@@ -10,8 +10,10 @@ import Foundation
 /// (an old Ollama, long since idle on loopback) and report whatever it finds as
 /// if it were the served model. Reading `--nnodes / --node-rank / --headless /
 /// --master-addr` off the command line tells the truth instead.
+/// Hyperflare's orbit ranks use another dialect again: --rank/--rendezvous/
+/// --tensor-parallel, and only rank 0 owns the HTTP port.
 public struct InferenceProcessInfo: Sendable, Equatable {
-    /// "vllm" | "sglang" | "ollama" | "llama.cpp" | ""
+    /// "vllm" | "sglang" | "tensorfold" | "hyperflare" | "ollama" | "llama.cpp" | ""
     public var kind: String = ""
     /// Rank of the local worker as reported by the process title
     /// (`VLLM::Worker_TP3` -> 3), when the engine exposes one.
@@ -28,6 +30,8 @@ public struct InferenceProcessInfo: Sendable, Equatable {
     public var tensorParallel: Int?
     /// "host:port" rendezvous address, shared by every node of one deployment.
     public var masterAddr: String?
+    /// Hyperflare's core deployment id (e.g. "gb10-tp2-cluster").
+    public var deploymentID: String?
     public var quantization: String?
     public var maxModelLen: Int?
     /// Speculative-decoding draft model (`--drafter`). Worth surfacing: it is the
@@ -120,8 +124,7 @@ public enum ClusterTaskBuilder {
 
         for node in nodes {
             for info in node.processes where info.kind != "ollama" {
-                guard let master = info.masterAddr, !master.isEmpty else { continue }
-                let key = "\(master)|\(info.modelKey ?? info.servedModelName ?? "?")"
+                guard let key = groupingKey(for: info) else { continue }
                 if groups[key] == nil { order.append(key) }
                 groups[key, default: []].append((node.name, node.host, info))
             }
@@ -156,6 +159,29 @@ public enum ClusterTaskBuilder {
                 }
             )
         }
+    }
+
+    /// Key that puts every rank of one deployment in the same group.
+    ///
+    /// vLLM/SGLang/TensorFold expose the same rendezvous string on every rank.
+    /// Hyperflare is different in two ways: rank 0 binds a wildcard
+    /// (`--rendezvous 0.0.0.0:29800`) while workers join `10.0.0.1:29800`, and
+    /// only rank 0 has the positional core path (workers carry no modelKey).
+    /// Pair Hyperflare ranks by rendezvous port + deployment id instead of the
+    /// literal host or model key. One live rendezvous port belongs to one group.
+    static func groupingKey(for info: InferenceProcessInfo) -> String? {
+        if info.kind == "hyperflare" {
+            guard let master = info.masterAddr, let port = rendezvousPort(master) else { return nil }
+            return "hyperflare|\(port)|\(info.deploymentID ?? "?")|\(info.tensorParallel ?? 1)"
+        }
+        guard let master = info.masterAddr, !master.isEmpty else { return nil }
+        return "\(master)|\(info.modelKey ?? info.servedModelName ?? "?")"
+    }
+
+    static func rendezvousPort(_ address: String) -> String? {
+        guard let colon = address.lastIndex(of: ":") else { return nil }
+        let port = address[address.index(after: colon)...]
+        return port.isEmpty ? nil : String(port)
     }
 
     /// "models--example-org--GLM-5.3-Flash-tr3-4bpw" -> "GLM-5.3-Flash-tr3-4bpw"
@@ -205,7 +231,7 @@ public enum InferenceCandidates {
     /// showing every listening socket as a "choice" is noise, and the point of
     /// this list is to make a decision easy.
     public static let knownPorts: Set<Int> = [
-        11434, 1234, 8000, 8080, 8081, 8888, 18300, 30000, 5000, 9000,
+        11434, 1234, 8000, 8080, 8081, 8888, 18000, 18300, 30000, 5000, 9000,
     ]
 
     public static func build(
@@ -219,10 +245,10 @@ public enum InferenceCandidates {
             // A vLLM headless rank declares a --port it never serves on; skip it
             // so the picker does not offer a dead endpoint as a choice.
             guard let port = info.port, !(info.headless && info.kind == "vllm") else { continue }
-            // TensorFold's own API binds loopback (its public face is a separate
-            // auth proxy the deployment runs alongside), so the picker must not
-            // claim it is reachable at the machine's address.
-            let loopbackOnly = info.headless || info.kind == "tensorfold"
+            // TensorFold and default Hyperflare bind loopback (their public face
+            // is a separate auth proxy / tunnel), so the picker must not claim
+            // they are reachable at the machine's address.
+            let loopbackOnly = info.headless || info.kind == "tensorfold" || info.kind == "hyperflare"
             byPort[port] = InferenceCandidate(
                 port: port,
                 engine: info.kind,
@@ -283,6 +309,8 @@ public enum InferenceProcessParser {
                 results.append(parseVllm(line))
             } else if line.contains("tensorfold serve") || line.contains("/tensorfold ") {
                 results.append(parseTensorFold(line))
+            } else if line.contains("flare run") {
+                results.append(parseHyperflare(line))
             } else if line.contains("sglang") {
                 var info = InferenceProcessInfo()
                 info.kind = "sglang"
@@ -394,6 +422,64 @@ public enum InferenceProcessParser {
             }
         }
         return info
+    }
+
+    /// Hyperflare's child process line (`flare run`). Live TP2 pair, flare 0.7.4:
+    ///
+    ///   rank 0: flare run /.../cores/models/<core>/<build>/model.safetensors
+    ///           --rank 0 --rendezvous 0.0.0.0:29800 --tensor-parallel 2
+    ///           --deployment gb10-tp2-cluster --host 127.0.0.1 --port 18000
+    ///           --served-model-name dgx-spark --mtp-draft-tokens 5 ...
+    ///   rank 1: flare run --core-cache ... --rank 1
+    ///           --rendezvous 10.0.0.1:29800 --tensor-parallel 2 ...
+    ///
+    /// Only rank 0 owns the HTTP endpoint. The positional core path also appears
+    /// only there, so the task model comes from rank 0; `--served-model-name` is
+    /// the client alias (dgx-spark), not the loaded weights, and is deliberately
+    /// not used as the task identity (same rule as TensorFold's --name).
+    static func parseHyperflare(_ line: String) -> InferenceProcessInfo {
+        var info = InferenceProcessInfo()
+        info.kind = "hyperflare"
+        info.nodeRank = intValue(of: "--rank", in: line)
+        info.tensorParallel = tensorParallelValue(in: line)
+        info.masterAddr = value(of: "--rendezvous", in: line)
+        info.deploymentID = value(of: "--deployment", in: line)
+        let rank = info.nodeRank ?? 0
+        info.headless = rank != 0
+        if rank == 0 {
+            info.port = intValue(of: "--port", in: line) ?? 8000
+        }
+        if let range = line.range(of: "flare run ") {
+            let tail = line[range.upperBound...].trimmingCharacters(in: .whitespaces)
+            if !tail.hasPrefix("--") {
+                let path = String(tail.prefix { $0 != " " })
+                info.modelKey = hyperflareModelKey(path)
+            }
+        }
+        if let drafts = intValue(of: "--mtp-draft-tokens", in: line), drafts > 0 {
+            info.drafter = "MTP×\(drafts)"
+        }
+        return info
+    }
+
+    /// Hyperflare stages cores under `<cache>/models/<core>/<build>/model.safetensors`.
+    /// Strip the cache, build hash and filename so the task banner names the core
+    /// (`dsv41-1214-trellismx-235bpw-checkpoint`), not "model.safetensors".
+    static func hyperflareModelKey(_ path: String) -> String {
+        if let marker = path.range(of: "/models/") {
+            let rest = path[marker.upperBound...]
+            let name = rest.prefix { $0 != "/" }
+            if !name.isEmpty, name != "model.safetensors" { return String(name) }
+        }
+        if let snapshots = path.range(of: "/snapshots/") {
+            return String(path[..<snapshots.lowerBound])
+        }
+        return path
+    }
+
+    static func tensorParallelValue(in line: String) -> Int? {
+        guard let raw = value(of: "--tensor-parallel", in: line) else { return nil }
+        return raw.split(separator: ",").first.flatMap { Int($0) } ?? Int(raw)
     }
 
     /// `--master-addr HOST` (+ `--master-port PORT`) or `--dist-init-addr HOST:PORT`.

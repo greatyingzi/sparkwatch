@@ -511,6 +511,9 @@ struct MachinePanels: View {
         if inference.prefillTPSNative != nil {
             return "实时（引擎 /health 原生速率）"
         }
+        if inference.engine == "Hyperflare" {
+            return "Hyperflare 不导出 prefill 耗时，无法给出 tok/s；已计算的 prompt token 仍计入账本"
+        }
         if let cached = inference.cachedTokens, let prompt = inference.promptTokens, prompt > 0 {
             let uncached = max(0, prompt - cached)
             return String(format: "其中缓存命中 %.1fM、实际计算 %.1fM（引擎只在请求结束时记账）",
@@ -532,9 +535,13 @@ struct MachinePanels: View {
     private func tiles(_ inference: InferenceSample) -> [Tile] {
         var out: [Tile] = []
         if let kv = inference.kvUsagePct {
-            out.append(Tile(label: "最满流上下文", value: String(format: "%.0f%%", kv),
+            let hyperflare = inference.engine == "Hyperflare"
+            out.append(Tile(label: hyperflare ? "KV 池占用" : "最满流上下文",
+                            value: String(format: "%.0f%%", kv),
                             tint: palette.kv(kv),
-                            help: "每条流自己的 cache ÷ 它的上下文窗口，取最满的一条——不是共享池占用。该引擎版本不导出池页数，所以这里没有 5.2M token 池的读数"))
+                            help: hyperflare
+                                ? "Hyperflare 的共享 KV 池占用：新版按活动请求持有+预留页 ÷ 总页数；0.7.4 没有该拆分，取非空闲页 ÷ 总页数（含保留的 prefix checkpoint）"
+                                : "每条流自己的 cache ÷ 它的上下文窗口，取最满的一条——不是共享池占用。该引擎版本不导出池页数，所以这里没有 5.2M token 池的读数"))
         }
         if let running = inference.running {
             out.append(Tile(label: "运行 / 等待",

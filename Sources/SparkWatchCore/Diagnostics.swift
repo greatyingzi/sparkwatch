@@ -27,7 +27,7 @@ public enum Diagnostics {
 
     /// Ports commonly used by local inference servers — used as a fallback when
     /// the box cannot enumerate its own listeners.
-    public static let candidatePorts = [8000, 18300, 8080, 30000, 11434, 1234, 5000, 8081, 9000]
+    public static let candidatePorts = [8000, 18300, 18000, 8080, 30000, 11434, 1234, 5000, 8081, 9000]
 
     /// Ports that are never an inference server, so probing them is just noise:
     /// ssh / dns / nfs / cups / https / the DGX Dashboard / Tailscale.
@@ -138,6 +138,7 @@ public enum Diagnostics {
                 else if body.contains("sglang:") { hit.engine = "SGLang"; hit.confidence = 30 }
                 else if body.contains("llamacpp:") { hit.engine = "llama.cpp"; hit.confidence = 30 }
                 else if body.contains("tgi_") { hit.engine = "TGI"; hit.confidence = 30 }
+                else if body.contains("flare_") { hit.engine = "Hyperflare"; hit.confidence = 30 }
                 else if PrometheusParser.looksLikeMetrics(body) { hit.engine = "Prometheus"; hit.confidence = 20 }
             case "ps":
                 if body.contains("\"models\"") { hit.engine = "Ollama"; hit.confidence = 25 }

@@ -18,13 +18,16 @@ import Foundation
 //                 `{"error":"Unexpected endpoint or method. (GET /metrics)"}`,
 //                 so the status code proves nothing; the body must be validated.
 //   Ollama      : /api/ps [{name, size, size_vram, expires_at}] — no counters at all.
+//   Hyperflare  : flare_* metrics (generated/prefill tokens, cache reuse,
+//                 active/pending, KV pool, draft acceptance) + /v1/models for
+//                 the model alias, modality and 1M context length.
 //   Generic     : /v1/models (OpenAI-compatible) — model name + reachability only.
 //
 // The UI keys off `capabilities`, so a node backed by an engine without counters
 // shows "no rate metrics" instead of an empty speed readout that looks broken.
 
 public enum EngineKind: String, Sendable, CaseIterable {
-    case vllm, sglang, llamaCpp = "llama.cpp", tensorFold = "TensorFold", tgi
+    case vllm, sglang, llamaCpp = "llama.cpp", tensorFold = "TensorFold", hyperflare = "Hyperflare", tgi
     case ollama = "Ollama", lmStudio = "LM Studio"
     case openAICompatible = "OpenAI 兼容"
 
@@ -154,9 +157,19 @@ public struct InferenceProbe: Sendable {
             sample.capabilities = .init(
                 hasTokenCounters: true,
                 hasRequestCounters: true,
-                hasSpeed: snapshot.nativeGenerationTPS != nil || snapshot.generationTokens > 0,
+                hasSpeed: snapshot.nativeGenerationTPS != nil
+                    || snapshot.generationTokens > 0
+                    || sample.engine == EngineKind.hyperflare.label,
                 hasModelDetail: true
             )
+            // Hyperflare's /metrics has no model label and its /health is only
+            // {"status":"ok"}; /v1/models is where its alias, modality and
+            // context window live. Read it once, before the generic name fallback.
+            if sample.engine == EngineKind.hyperflare.label,
+                let card = try await fetchJSON(base: base, path: "v1/models")
+            {
+                Self.mergeHyperflareModelCard(card, into: &sample)
+            }
             if sample.model == nil {
                 sample.model = await modelName(base: base)
             }
@@ -372,6 +385,25 @@ public struct InferenceProbe: Sendable {
         sample.e2eP95Seconds = snapshot.e2eP95Seconds
         sample.itlP95Seconds = snapshot.itlP95Seconds
         return sample
+    }
+
+    /// Hyperflare's model card carries the only model identity and context the
+    /// endpoint exposes: `/metrics` has no model label, and `/health` is just a
+    /// status word. The OpenAI-compatible card has `id` (the serving alias),
+    /// `max_model_len` and `architecture.modality`.
+    ///
+    /// Live: {id: "dgx-spark", max_model_len: 1048576,
+    ///        architecture: {modality: "text+image->text"}}.
+    static func mergeHyperflareModelCard(_ card: [String: Any], into sample: inout InferenceSample) {
+        let entries = (card["data"] as? [[String: Any]]) ?? (card["models"] as? [[String: Any]])
+        guard let first = entries?.first else { return }
+        if let id = first["id"] as? String, !id.isEmpty { sample.model = id }
+        if let context = number(first["max_model_len"]) { sample.contextLength = Int(context) }
+        if let architecture = first["architecture"] as? [String: Any],
+            let modality = architecture["modality"] as? String, !modality.isEmpty
+        {
+            sample.architecture = modality
+        }
     }
 
     /// TensorFold splits its state in two: `/metrics` counts *finished* work, and

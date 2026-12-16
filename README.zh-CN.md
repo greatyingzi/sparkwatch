@@ -40,7 +40,7 @@ DGX 2/2 · 00 95% 45° ▶28/s · 01 0% 54°
 横幅，每张卡说明自己的角色（`rank 0 · API` / `rank 1 · headless worker`）。worker 旧端口上那个
 闲置残留引擎不会被误认成正在服务的模型。见[多机任务](#多机任务)。
 
-**不只是硬件，还有推理。** vLLM、SGLang、llama.cpp、TGI、LM Studio、Ollama 以及任何
+**不只是硬件，还有推理。** vLLM、SGLang、Hyperflare、llama.cpp、TGI、LM Studio、Ollama 以及任何
 OpenAI 兼容端点，从端点自动识别——解码速率、队列、KV 压力、投机接受率、延迟分位、
 token 与能耗账本。见[支持的推理引擎](#支持的推理引擎)。
 
@@ -288,6 +288,7 @@ SparkWatch 是它们的交集：**同时看两台机器、走官方 dashboard �
 | **LM Studio** | `/api/v0/models` | 模型、加载状态、量化、架构、上下文；**无计数器** | ✅ :1234 上的 server |
 | **Ollama** | `/api/ps` | 已加载模型、VRAM、量化、参数量；**无计数器** | ✅ spark-b :11434 |
 | **TensorFold** | `/metrics` 含 `tensorfold:`（或旧版 `tensorfold_`）族 | 解码/填充速率（`/health` 实时值优先）、running/waiting、KV%、MTP 接受率、TTFT 与延迟分位 | ✅ 客户机 `:1235`→`:18000`（2026-10-30，两代 `/health` schema） |
+| **Hyperflare**（Flare） | `/metrics` 含 `flare_` 族 + `/v1/models` | 实时解码 tok/s（计数器差值）、token/prefill 计数、running/pending、KV 池占用、前缀缓存命中、MTP 接受率、模型与上下文；**不导出 prefill 耗时**，所以 prefill tok/s 留 `--` | ✅ flare 0.7.4，DGX Spark TP2 `:18000`（2026-12-16，0.25 s 采样验证计数器实时增长） |
 | **TGI** | `/metrics` 含 `tgi_` 族 | token、批大小、队列 | ❌ 只有名字——没有活的 TGI 可测 |
 | 任何 **OpenAI 兼容** | `/v1/models` | 模型名 + 可达性 | ✅ 走 llama.cpp 那条路 |
 
@@ -300,6 +301,7 @@ SparkWatch 是它们的交集：**同时看两台机器、走官方 dashboard �
 * **llama.cpp 不带 `--metrics` 时返回 501。** 想要 token 计数就用 `--metrics` 启动；
   否则卡片只退回到模型事实。
 * **vLLM 在 `/` 上返回 404** 但其实服务正常，所以"可达"指"任何 HTTP 应答"，不是 2xx。
+* **Hyperflare 的 `/metrics` 没有模型标签，`/health` 只有一个状态词。** 模型别名、模态与上下文取自 `/v1/models`；prompt token 要加 `flare_prefill_tokens_total` 和 GPU/host 两个前缀复用计数器。0.7.4 的 KV 数字由非空闲页推导（含保留的 prefix checkpoint），新版直接导出活动请求占比。
 * **Ollama 与 LM Studio 默认只监听 loopback。** SparkWatch 经 SSH 通道（在机器上 curl）
   够到它们，什么都不暴露——见 `SshCurlTransport`。把 URL 指向机器的 tailnet 地址也行，
   前提是你把 server 绑到那上面。

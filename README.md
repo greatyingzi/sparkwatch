@@ -51,7 +51,7 @@ card states its own role (`rank 0 · API` / `rank 1 · headless worker`). An idl
 leftover engine on the worker's old port is not mistaken for the serving model.
 See [Multi-machine tasks](#multi-machine-tasks).
 
-**Inference, not just hardware.** vLLM, SGLang, llama.cpp, TGI, LM Studio,
+**Inference, not just hardware.** vLLM, SGLang, Hyperflare, llama.cpp, TGI, LM Studio,
 Ollama and anything OpenAI-compatible, detected from the endpoint — decode rate,
 queue, KV pressure, speculative acceptance, latency percentiles, token and
 energy ledgers. See [Inference engines](#supported-inference-engines).
@@ -343,6 +343,7 @@ means verified against a live server; the payload shapes are in the unit tests.
 | --- | --- | --- | --- |
 | **vLLM** | `/metrics` with `vllm:` families | tokens, running/waiting, KV%, tok/s, model, request counts | ✅ spark-a :18300 |
 | **SGLang** | `/metrics` with `sglang:` families | same family as vLLM, plus native throughput | ⚠️ family names only (no live SGLang here) |
+| **Hyperflare** / Flare | `/metrics` with `flare_` families + `/v1/models` | live decode tok/s (counter delta), tokens, running/pending, KV pool, prompt-cache hit, draft acceptance, model + context; **no prefill time**, so prefill tok/s stays `--` | ✅ flare 0.7.4, DGX Spark TP2 :18000 |
 | **llama.cpp** / llama-server | `/metrics` with `llamacpp:` + `/v1/models` `meta` | tokens, processing/deferred, native tok/s, spec-decode acceptance, quant, context, params | ✅ llama-server 0.4.1 (Qwen2.5-0.5B) |
 | **LM Studio** | `/api/v0/models` | model, loaded state, quant, arch, context; **no counters** | ✅ server on :1234 |
 | **Ollama** | `/api/ps` | loaded model, VRAM, quant, params; **no counters** | ✅ spark-b :11434 |
@@ -360,6 +361,7 @@ Traps that this matrix exists to document:
   want token counters; otherwise the card falls back to model facts only.
 * **vLLM answers 404 on `/`** while serving fine, so reachability means "any
   HTTP answer", not 2xx.
+* **Hyperflare's metrics carry no model label and `/health` is only a status word.** The model alias, modality and context window come from `/v1/models`; prompt tokens are the sum of `flare_prefill_tokens_total` and both cache-reuse counters. The 0.7.4 KV figure is derived from non-free pages (it includes retained prefix checkpoints); newer builds export the active-request ratio directly.
 * **Ollama and LM Studio are loopback-only by default.** SparkWatch reaches them
   through the SSH channel (curl on the box) without exposing anything — see
   `SshCurlTransport`. Pointing the URL at the box's tailnet address works too if

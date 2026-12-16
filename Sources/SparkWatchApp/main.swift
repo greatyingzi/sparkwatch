@@ -337,7 +337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         alert.informativeText = """
         DGX / GPU 节点菜单栏监控
 
-        数据通道：官方 DGX Dashboard SSE（走 SSH 隧道）+ 推理引擎 /metrics（自动识别 vLLM / SGLang / llama.cpp / LM Studio / Ollama）+ 按需 SSH 采集
+        数据通道：官方 DGX Dashboard SSE（走 SSH 隧道）+ 推理引擎 /metrics（自动识别 vLLM / SGLang / TensorFold / Hyperflare / llama.cpp / LM Studio / Ollama）+ 按需 SSH 采集
         零侵入：不在被监控的机器上安装任何东西
 
         配置：\(SettingsStore.settingsURL.path)

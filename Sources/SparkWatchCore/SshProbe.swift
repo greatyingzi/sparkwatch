@@ -55,7 +55,7 @@ public enum SshProbe {
     echo '##netdev2'; cat /proc/net/dev
     echo '##diskstat2'; for d in /sys/block/*; do n=$(basename $d); case $n in loop*|ram*|sr*|zram*) continue;; esac; echo "$n $(cat $d/stat 2>/dev/null)"; done
     echo '##tailscale'; if command -v tailscale >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then tailscale status --json 2>/dev/null | python3 -c "import json,sys;d=json.load(sys.stdin);s=d.get('Self') or {};print(json.dumps({'Version':d.get('Version'),'BackendState':d.get('BackendState'),'Self':{k:s.get(k) for k in ('Online','Relay','KeyExpiry','TailscaleIPs','HostName','Expired')}}))" 2>/dev/null || echo 'unavailable'; else echo 'unavailable'; fi
-    echo '##infer'; ps -eo args 2>/dev/null | grep -E 'vllm serve|VLLM::Worker|tensorfold serve|sglang|ollama serve|llama-server' | grep -v grep | head -10 || true
+    echo '##infer'; ps -eo args 2>/dev/null | grep -E 'vllm serve|VLLM::Worker|tensorfold serve|flare run|sglang|ollama serve|llama-server' | grep -v grep | head -10 || true
     echo '##ports'; ss -tlnH 2>/dev/null | awk '{print $4}' | head -40 || true
     echo '##done'
     """

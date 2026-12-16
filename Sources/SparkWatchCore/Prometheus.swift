@@ -22,6 +22,11 @@ import Foundation
 //             tgi_batch_current_size, tgi_queue_size, tgi_request_success
 //                                             [from TGI's metric registry —
 //                                              NOT validated against a live TGI]
+//   Hyperflare flare_generated_tokens_total, flare_prefill_tokens_total,
+//             flare_cache_reused_tokens_total, flare_active_requests,
+//             flare_pending_requests, flare_kv_cache_usage_ratio,
+//             flare_accepted_draft_tokens_total
+//                                             [live: flare 0.7.4, DGX Spark TP2]
 //
 // The summation rule is the one that bites in practice (first learned on the
 // SGLang side of an x86 two-GPU box): a metric family can be split across several series
@@ -243,6 +248,48 @@ public enum PrometheusParser {
             snapshot.stalledRequests = values["tensorfold_requests_stalled"]
             snapshot.engineFatal = (values["tensorfold_engine_fatal"] ?? 0) >= 1
 
+        case "hyperflare":
+            // NVIDIA Hyperflare / Flare (live: 0.7.4, DGX Spark TP2). Unlike
+            // TensorFold's boundary-published totals, both counters move during
+            // a request: sampled every 0.25 s, generated_tokens grew 9→28 per
+            // interval and prefill_tokens advanced while prompt work ran.
+            snapshot.generationTokens = values["flare_generated_tokens_total"] ?? 0
+
+            // Hyperflare separates computed prompt tokens from reused ones, and
+            // reuse spans two tiers (GPU checkpoints + host store). Add both.
+            // Verified on a live 42-token prompt: prefill 41 + reused 1 = usage 42.
+            let gpuReused = values["flare_cache_reused_tokens_total"]
+            let hostReused = values["flare_host_cache_reused_tokens_total"]
+            let reused = (gpuReused ?? 0) + (hostReused ?? 0)
+            if gpuReused != nil || hostReused != nil {
+                snapshot.cachedTokens = reused
+            }
+            snapshot.promptTokens = (values["flare_prefill_tokens_total"] ?? 0) + reused
+
+            snapshot.processedRequests = values["flare_requests_completed_total"] ?? 0
+            snapshot.activeRequests = values["flare_active_requests"] ?? 0
+            snapshot.queuedRequests = values["flare_pending_requests"] ?? 0
+
+            // Current builds publish the active-request pool ratio directly.
+            // 0.7.4 has no request/reserved-page gauge: derive the share of the
+            // pool that is not free. That includes retained prefix checkpoints,
+            // which the UI names explicitly when it displays this number.
+            if let ratio = values["flare_kv_cache_usage_ratio"] {
+                snapshot.kvUsagePct = min(max(ratio, 0), 1) * 100
+            } else if let total = values["flare_total_kv_pages"], total > 0 {
+                let free = values["flare_free_kv_pages"] ?? 0
+                snapshot.kvUsagePct = min(max(total - free, 0), total) / total * 100
+            }
+
+            // Accepted draft tokens ÷ draft positions verified in progressing
+            // rounds. Both are cumulative counters, so the ratio covers all work
+            // since server start, matching the other engines' acceptance tile.
+            if let accepted = values["flare_accepted_draft_tokens_total"],
+                let verified = values["flare_verification_draft_tokens_total"], verified > 0
+            {
+                snapshot.specAcceptance = accepted / verified * 100
+            }
+
         default:
             return nil
         }
@@ -271,6 +318,7 @@ public enum PrometheusParser {
         switch family {
         case "vllm", "sglang": family + ":"
         case "tensorfold": "tensorfold:"
+        case "hyperflare": "flare_"
         default: family + ":"
         }
     }
@@ -328,6 +376,7 @@ public enum PrometheusParser {
         if metricName.hasPrefix("llamacpp:") { return "llamacpp" }
         if metricName.hasPrefix("tensorfold:") { return "tensorfold" }
         if metricName.hasPrefix("tensorfold_") { return "tensorfold" }
+        if metricName.hasPrefix("flare_") { return "hyperflare" }
         if metricName.hasPrefix("tgi_") { return "tgi" }
         return nil
     }
@@ -338,6 +387,7 @@ public enum PrometheusParser {
         case "sglang": "SGLang"
         case "llamacpp": "llama.cpp"
         case "tensorfold": "TensorFold"
+        case "hyperflare": "Hyperflare"
         case "tgi": "TGI"
         default: family
         }
@@ -346,7 +396,7 @@ public enum PrometheusParser {
     /// One engine per endpoint normally; if several families appear, prefer the
     /// one with the real counters.
     private static func preferredFamily(in families: Set<String>) -> String? {
-        for candidate in ["vllm", "sglang", "tensorfold", "llamacpp", "tgi"]
+        for candidate in ["vllm", "sglang", "tensorfold", "hyperflare", "llamacpp", "tgi"]
         where families.contains(candidate) {
             return candidate
         }

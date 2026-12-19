@@ -75,8 +75,18 @@ public struct EventLog: Sendable, Codable {
     }
 
     /// 新的在前。
+    ///
+    /// 只对**索引**排序再按序取事件：WatchEvent 带多条字符串，直接 sort 整
+    /// 结构体会搬动大量字节（sample：2000 条排序 ≈11 ms/拍）。索引是 Int，
+    /// 比较只看日期，语义不变。
     public func recent(limit: Int) -> [WatchEvent] {
-        Array(events.sorted { $0.at > $1.at }.prefix(max(0, limit)))
+        let wanted = max(0, limit)
+        guard wanted > 0, !events.isEmpty else { return [] }
+        if wanted >= events.count {
+            return events.indices.sorted { events[$0].at > events[$1].at }.map { events[$0] }
+        }
+        let indices = events.indices.sorted { events[$0].at > events[$1].at }.prefix(wanted)
+        return indices.map { events[$0] }
     }
 
     public func all() -> [WatchEvent] { events }

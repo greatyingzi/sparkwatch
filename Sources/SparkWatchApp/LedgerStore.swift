@@ -13,8 +13,9 @@ import SparkWatchCore
 /// Everything here is **derived from what the collector already samples**: no extra
 /// network or SSH traffic. A monitor that doubles the load it measures is worse than
 /// no monitor.
-@MainActor
-final class LedgerStore {
+/// `actor`：账本的记账、派生查询与 JSON 序列化都在这个后台执行器上完成。
+/// MainActor 只接收已经算好的 `LedgerProjection` / `GpuChartSeries`，不再做数学和 IO。
+actor LedgerStore {
     private(set) var history = GpuHistory()
     private(set) var energy = EnergyLedger()
     private(set) var tokens = TokenLedger()
@@ -48,11 +49,11 @@ final class LedgerStore {
     /// persisted history threadbare. Reading, on the other hand, is exactly what makes
     /// a diagnostic render or `--print-chart` dump show the *real* series instead of the
     /// two seconds it just collected.
-    private let readOnly: Bool
+    nonisolated let readOnly: Bool
 
     /// 只读标记的对外读法：demo 播种只应发生在只读实例上——预览/CLI 的 save()
     /// 是 no-op，种子只活在内存；可写实例会把种子随 save() 写进真实账本文件。
-    var isReadOnly: Bool { readOnly }
+    nonisolated var isReadOnly: Bool { readOnly }
 
     /// 回放/诊断：账本里出现过的全部节点 id（并集升序）。
     /// --data-dir 预览用它把 demo 节点重映射到真实 id，机器页才取得到历史。
@@ -89,10 +90,92 @@ final class LedgerStore {
         energy.recordedWatts(atMinute: minute)
     }
 
+    // MARK: - 派生视图（后台计算，MainActor 只接收结果）
+
+    func historyNodeIDs() -> [UUID] { history.nodeIDs }
+
+    func historyPoints(nodeID: UUID, window: TimeInterval, now: Date = Date()) -> [GpuHistory.Point] {
+        history.points(nodeID: nodeID, window: window, now: now)
+    }
+
+    func historySpan(nodeID: UUID) -> TimeInterval {
+        history.span(nodeID: nodeID)
+    }
+
+    /// 机器详情页 GPU 历史图的全部派生数据。一次调用完成几何、分桶、平滑。
+    func chartSeries(nodeID: UUID, requested: TimeInterval, now: Date = Date()) -> GpuChartSeries {
+        let available = history.span(nodeID: nodeID)
+        let scale = GpuChartScale.resolve(requested: requested, available: available)
+        let points = history.points(nodeID: nodeID, window: scale.window, now: now)
+        let data = GpuHistory.binned(points, into: scale.buckets, window: scale.window, now: now)
+        let radius = max(2, min(8, scale.buckets / 40))
+        return GpuChartSeries(
+            requested: requested,
+            available: available,
+            window: scale.window,
+            buckets: scale.buckets,
+            zoomed: scale.zoomed,
+            bucketSeconds: scale.bucketSeconds,
+            util: data.util,
+            power: data.power,
+            temp: data.temp,
+            utilLow: data.utilLow,
+            utilHigh: data.utilHigh,
+            maxUtil: data.maxUtil,
+            maxPower: data.maxPower,
+            maxTemp: data.maxTemp,
+            smoothUtil: ChartSmoothing.movingAverage(data.util, radius: radius),
+            smoothPower: ChartSmoothing.movingAverage(data.power, radius: radius),
+            smoothTemp: ChartSmoothing.movingAverage(data.temp, radius: radius)
+        )
+    }
+
+    /// 一拍的全部账本展示值。查询口径与原 AppModel.mirrorLedgers 逐项一致。
+    func projection(
+        tokenRange: TokenLedger.Range,
+        selectedTokenDay: String?,
+        selectedEnergyDay: String?,
+        now: Date = Date()
+    ) -> LedgerProjection {
+        LedgerProjection(
+            energySnapshot: energy.snapshot(now: now),
+            hourlyWatts: energy.hourlyWatts(hours: 24, now: now),
+            tokenTotals: tokens.totals(tokenRange, now: now),
+            tokenRows: tokens.byModel(tokenRange, now: now),
+            tokenDaily: tokens.daily(days: 14, now: now, timeZone: .current),
+            energyDaily: energy.daily(days: 31, now: now, timeZone: .current),
+            tokenDayDetail: selectedTokenDay.flatMap {
+                tokens.dayDetail(day: $0, timeZone: .current)
+            },
+            energyDayDetail: selectedEnergyDay.flatMap {
+                energy.dayDetail(day: $0, timeZone: .current)
+            },
+            events: events.recent(limit: 80)
+        )
+    }
+
     init(readOnly: Bool = false, directory: URL? = nil) {
+        // Actor initialisers are nonisolated: decode before assigning stored state,
+        // rather than calling the actor-isolated load() helper.
+        let resolved = directory ?? SettingsStore.directory
+        let loadedHistory = Self.loadLedger(
+            resolved.appendingPathComponent("gpu-history.json"), GpuHistory.decode, GpuHistory()
+        )
+        let loadedEnergy = Self.loadLedger(
+            resolved.appendingPathComponent("energy.json"), EnergyLedger.decode, EnergyLedger()
+        )
+        let loadedTokens = Self.loadLedger(
+            resolved.appendingPathComponent("token-ledger.json"), TokenLedger.decode, TokenLedger()
+        )
+        let loadedEvents = Self.loadLedger(
+            resolved.appendingPathComponent("events.json"), EventLog.decode, EventLog()
+        )
         self.readOnly = readOnly
-        self.directory = directory ?? SettingsStore.directory
-        load()
+        self.directory = resolved
+        self.history = loadedHistory
+        self.energy = loadedEnergy
+        self.tokens = loadedTokens
+        self.events = loadedEvents
     }
 
     // MARK: - Recording
@@ -159,14 +242,14 @@ final class LedgerStore {
             emitTransitionEvents(for: node, task: tasks.first { $0.nodes.contains(node.name) }, at: now)
         }
 
-        // **`save()` owns the interval; do not pre-set `lastSave` here.**
+        // **Persistence is scheduled by the caller after the projection is published.**
         //
-        // This used to read `lastSave = now; save()`, which made `save()`'s own
-        // `now - lastSave >= saveInterval` check fail by construction — so the ledgers
-        // were never written on the interval at all, only when an event forced a save
-        // or on quit. Measured 2026-10-10: 75 s with the app running and not a single
-        // byte written.
-        save()
+        // `record()` is on the ledger actor now, so `save()` would no longer block the
+        // main thread — but encoding the full ledgers still takes ~250 ms. Doing it
+        // inside `record()` would queue the next projection behind the encode and delay
+        // the UI update by that amount every 30 s. Instead AppModel calls
+        // `persistIfDue()` after publishing the tick, so the encode runs on this actor
+        // while the UI is already painting the new numbers.
     }
 
     static func port(from endpoint: String?) -> Int {
@@ -243,6 +326,11 @@ final class LedgerStore {
                 message: "\(node.name) \(verb) \(model)"
             ))
         }
+    }
+
+    /// 持久化入口：只在别的 actor 方法之外调用；`save()` 自己的间隔判断保持不变。
+    func persistIfDue() {
+        save()
     }
 
     /// A user-visible action or app-level note (benchmark finished, settings saved).
@@ -447,19 +535,13 @@ final class LedgerStore {
 
     // MARK: - Persistence
 
-    private func load() {
-        if let data = try? Data(contentsOf: historyURL), let decoded = try? GpuHistory.decode(data) {
-            history = decoded
+    private static func loadLedger<T: Decodable>(
+        _ url: URL, _ decode: (Data) throws -> T, _ fallback: T
+    ) -> T {
+        guard let data = try? Data(contentsOf: url), let decoded = try? decode(data) else {
+            return fallback
         }
-        if let data = try? Data(contentsOf: energyURL), let decoded = try? EnergyLedger.decode(data) {
-            energy = decoded
-        }
-        if let data = try? Data(contentsOf: tokensURL), let decoded = try? TokenLedger.decode(data) {
-            tokens = decoded
-        }
-        if let data = try? Data(contentsOf: eventsURL), let decoded = try? EventLog.decode(data) {
-            events = decoded
-        }
+        return decoded
     }
 
     func save(force: Bool = false) {

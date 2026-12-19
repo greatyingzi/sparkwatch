@@ -40,17 +40,26 @@ final class RealDataFeeder {
         var key: String { "\(nodeID.uuidString)|\(port)|\(model)" }
     }
 
-    /// 从已加载账本提取最近 segmentSeconds 秒。无任何采样点返回 nil。
-    init?(ledgers: LedgerStore, segmentSeconds: TimeInterval = 1800, tick: TimeInterval = 2) {
+    private init(ledgers: LedgerStore, tick: TimeInterval) {
         self.ledgers = ledgers
         self.tick = tick
+    }
+
+    /// 从已加载账本提取最近 segmentSeconds 秒。无任何采样点返回 nil。
+    /// Async factory because the ledgers live on their own actor now.
+    static func make(
+        ledgers: LedgerStore,
+        segmentSeconds: TimeInterval = 1800,
+        tick: TimeInterval = 2
+    ) async -> RealDataFeeder? {
+        let feeder = RealDataFeeder(ledgers: ledgers, tick: tick)
         let now = Date()
         // 段窗口锚定**数据自身的最新点**而不是墙上时钟：fixture 常比渲染时刻
         // 陈旧几分钟甚至更久，按 now 取段会整段取空（实测覆盖 0/90 桶）。
         var dataNow = Date.distantPast
         var allPoints: [UUID: [GpuHistory.Point]] = [:]
-        for nodeID in ledgers.history.nodeIDs {
-            let points = ledgers.history.points(nodeID: nodeID, window: 8 * 3600, now: now)
+        for nodeID in await ledgers.historyNodeIDs() {
+            let points = await ledgers.historyPoints(nodeID: nodeID, window: 8 * 3600, now: now)
             if let last = points.last { dataNow = max(dataNow, last.at) }
             if !points.isEmpty { allPoints[nodeID] = points }
         }
@@ -61,45 +70,47 @@ final class RealDataFeeder {
             if !sliced.isEmpty { segs[nodeID] = sliced }
         }
         guard let primary = segs.values.first, !primary.isEmpty else { return nil }
-        segments = segs
-        primaryNodeID = segs.keys.sorted().first
-        segmentStartMinute = Int(floor(primary[0].at.timeIntervalSince1970 / 60))
-        segmentMinutes = max(1, Int((segmentSeconds / 60).rounded()))
+        feeder.segments = segs
+        feeder.primaryNodeID = segs.keys.sorted().first
+        feeder.segmentStartMinute = Int(floor(primary[0].at.timeIntervalSince1970 / 60))
+        feeder.segmentMinutes = max(1, Int((segmentSeconds / 60).rounded()))
 
         let segmentStartHour = Int(floor(primary[0].at.timeIntervalSince1970 / 3600))
         let segmentHours = max(1, Int((segmentSeconds / 3600).rounded(.up)))
-        for slice in ledgers.tokenFeedSlice(startHour: segmentStartHour, hours: segmentHours) {
+        let slices = await ledgers.tokenFeedSlice(startHour: segmentStartHour, hours: segmentHours)
+        for slice in slices {
             guard slice.segmentPrompt > 0 || slice.segmentCompletion > 0 || slice.segmentCached > 0
             else { continue }
             let ticks = segmentSeconds / tick
-            tokenPlan.append(TokenPlan(
+            feeder.tokenPlan.append(TokenPlan(
                 nodeID: slice.nodeID, port: slice.port, model: slice.model,
                 perTickPrompt: slice.segmentPrompt / ticks,
                 perTickCompletion: slice.segmentCompletion / ticks,
                 perTickCached: slice.segmentCached / ticks
             ))
-            counters["\(slice.nodeID.uuidString)|\(slice.port)|\(slice.model)"] = (
+            feeder.counters["\(slice.nodeID.uuidString)|\(slice.port)|\(slice.model)"] = (
                 slice.lastPrompt, slice.lastCompletion, slice.lastCached
             )
         }
+        return feeder
     }
 
     /// 重定基 + 投喂 count 个 tick。重复调用安全（rebase 只做一次）。
-    func feedTicks(_ count: Int) {
+    func feedTicks(_ count: Int) async {
         let now = Date()
         if !rebased {
-            rebaseSegment(end: now.addingTimeInterval(-Double(max(0, count)) * tick))
+            await rebaseSegment(end: now.addingTimeInterval(-Double(max(0, count)) * tick))
             rebased = true
         }
         for index in 0..<max(0, count) {
-            feedTick(at: now.addingTimeInterval(Double(index) * tick))
+            await feedTick(at: now.addingTimeInterval(Double(index) * tick))
         }
         fedTicks += max(0, count)
     }
 
     /// 把整段真实曲线（history 逐节点 + energy 机队瓦数）平移到
     /// [end − 段长, end]。段内每分钟无覆盖的能耗跳过——洞还是洞。
-    private func rebaseSegment(end: Date) {
+    private func rebaseSegment(end: Date) async {
         guard let primary = primaryNodeID,
             let first = segments.values.first?.first,
             let last = segments.values.first?.last
@@ -109,21 +120,21 @@ final class RealDataFeeder {
             for point in points {
                 var shifted = point
                 shifted.at = point.at.addingTimeInterval(shift)
-                ledgers.feedHistory(shifted, nodeID: nodeID)
+                await ledgers.feedHistory(shifted, nodeID: nodeID)
             }
         }
         for minute in segmentStartMinute..<(segmentStartMinute + segmentMinutes) {
-            guard let watts = ledgers.recordedWatts(atMinute: minute) else { continue }
+            guard let watts = await ledgers.recordedWatts(atMinute: minute) else { continue }
             let shiftedAt = Date(timeIntervalSince1970: Double(minute) * 60 + shift)
-            ledgers.feedEnergy(nodeID: primary, at: shiftedAt, watts: watts)
+            await ledgers.feedEnergy(nodeID: primary, at: shiftedAt, watts: watts)
         }
         _ = first // 段首仅用于文档语义；真正的平移基准是段末。
     }
 
-    private func feedTick(at now: Date) {
+    private func feedTick(at now: Date) async {
         for (nodeID, points) in segments {
             let point = points[fedTicks % points.count]
-            ledgers.feedHistory(
+            await ledgers.feedHistory(
                 .init(at: now, utilPct: point.utilPct, powerW: point.powerW, tempC: point.tempC,
                       acpitzC: point.acpitzC, smClockMHz: point.smClockMHz),
                 nodeID: nodeID
@@ -132,8 +143,8 @@ final class RealDataFeeder {
         // 能耗：机队瓦数一份（primary 记账），来源 = 段内循环到的真实分钟桶。
         if let primary = primaryNodeID {
             let minute = segmentStartMinute + (fedTicks % segmentMinutes)
-            if let w = ledgers.recordedWatts(atMinute: minute) { lastWatts[primary] = w }
-            ledgers.feedEnergy(nodeID: primary, at: now, watts: lastWatts[primary])
+            if let w = await ledgers.recordedWatts(atMinute: minute) { lastWatts[primary] = w }
+            await ledgers.feedEnergy(nodeID: primary, at: now, watts: lastWatts[primary])
         }
         for plan in tokenPlan {
             var counter = counters[plan.key]!
@@ -141,7 +152,7 @@ final class RealDataFeeder {
             counter.completion += plan.perTickCompletion
             counter.cached += plan.perTickCached
             counters[plan.key] = counter
-            ledgers.feedTokens(
+            await ledgers.feedTokens(
                 nodeID: plan.nodeID, port: plan.port, model: plan.model,
                 prompt: counter.prompt, completion: counter.completion, cached: counter.cached,
                 at: now

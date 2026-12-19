@@ -96,10 +96,25 @@ public struct GpuHistory: Sendable, Codable {
         byNode[nodeID] = list
     }
     /// 窗口内的点，按时间升序。
+    ///
+    /// 环形缓冲的存储顺序就是时间升序；用二分找起点只复制窗口内的点，
+    /// 不再对整段 8 h（约 1.9 万点）做 filter 分配。
     public func points(nodeID: UUID, window: TimeInterval, now: Date = Date()) -> [Point] {
         guard let list = byNode[nodeID] else { return [] }
         let cutoff = now.addingTimeInterval(-window)
-        return list.filter { $0.at >= cutoff }
+        var low = 0, high = list.count
+        while low < high {
+            let mid = (low + high) / 2
+            if list[mid].at < cutoff { low = mid + 1 } else { high = mid }
+        }
+        return Array(list[low...])
+    }
+
+    /// 这台机器当前环缓冲覆盖的时长（秒）：最旧点到最新点的距离。
+    /// 环本身已按 `maxAge` 剪枝，所以不需要再复制窗口内的点。
+    public func span(nodeID: UUID) -> TimeInterval {
+        guard let list = byNode[nodeID], let first = list.first, let last = list.last else { return 0 }
+        return max(0, last.at.timeIntervalSince(first.at))
     }
 
     /// 把一段点重采样成 N 个桶（每条序列一个数组，nil = 该桶无数据），供画曲线用。
@@ -138,9 +153,10 @@ public struct GpuHistory: Sendable, Codable {
         let snappedEnd = (now.timeIntervalSince1970 / width).rounded(.up) * width
         let end = Date(timeIntervalSince1970: snappedEnd)
         let start = end.addingTimeInterval(-window)
-        let inWindow = points
-            .filter { $0.at >= start && $0.at <= now }
-            .sorted { $0.at < $1.at }
+        let rawWindow = points.filter { $0.at >= start && $0.at <= now }
+        // 账本的环形缓冲本就按时间升序；只有外部调用者传乱序数组时才需要排序。
+        let alreadySorted = zip(rawWindow, rawWindow.dropFirst()).allSatisfy { $0.at <= $1.at }
+        let inWindow = alreadySorted ? rawWindow : rawWindow.sorted { $0.at < $1.at }
 
         var util = [Double?](repeating: nil, count: count)
         var power = [Double?](repeating: nil, count: count)
@@ -152,6 +168,9 @@ public struct GpuHistory: Sendable, Codable {
         // *and* keeps it honest (it is measured, not smoothed away).
         var utilLow = [Double?](repeating: nil, count: count)
         var utilHigh = [Double?](repeating: nil, count: count)
+        var maxUtil: Double?
+        var maxPower: Double?
+        var maxTemp: Double?
 
         // **单趟扫描。**
         //
@@ -208,9 +227,16 @@ public struct GpuHistory: Sendable, Codable {
                 sumUtil += value; nUtil += 1
                 low = min(low ?? value, value)
                 high = max(high ?? value, value)
+                maxUtil = max(maxUtil ?? value, value)
             }
-            if let value = point.powerW { sumPower += value; nPower += 1 }
-            if let value = point.tempC { sumTemp += value; nTemp += 1 }
+            if let value = point.powerW {
+                sumPower += value; nPower += 1
+                maxPower = max(maxPower ?? value, value)
+            }
+            if let value = point.tempC {
+                sumTemp += value; nTemp += 1
+                maxTemp = max(maxTemp ?? value, value)
+            }
             lastInBucket = point
         }
         flush()
@@ -218,9 +244,7 @@ public struct GpuHistory: Sendable, Codable {
         return (
             util, power, temp,
             utilLow, utilHigh,
-            inWindow.compactMap(\.utilPct).max(),
-            inWindow.compactMap(\.powerW).max(),
-            inWindow.compactMap(\.tempC).max()
+            maxUtil, maxPower, maxTemp
         )
     }
 

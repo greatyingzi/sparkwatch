@@ -90,6 +90,9 @@ final class DetailWindowManager {
         let hosting = NSHostingController(
             rootView: DetailView(model: model, state: state, onClose: { [weak self] in self?.close() })
         )
+        // 同上：窗口尺寸明确给定（window.minSize / setContentSize），不让 SwiftUI
+        // 每次约束更新时对整棵详情树跑 min/max sizeThatFits（滚动时每帧一次）。
+        hosting.sizingOptions = []
         // Default size from the screen, not a constant: a laptop and a 4K
         // display should not get the same window.
         let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
@@ -201,7 +204,13 @@ struct DetailView: View {
             toolbar
             Divider()
             if scrolls {
-                ScrollView(.vertical) { sizedBody }
+                // 同上：固定尺寸隔离层，避免滚动时父 VStack 重新量 ScrollView 的理想尺寸、
+                // 把整张详情卡重新 sizeThatFits。
+                GeometryReader { proxy in
+                    ScrollView(.vertical) { sizedBody }
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .scrollInteraction(model: model, region: "detail-vertical")
+                }
             } else {
                 sizedBody
             }
@@ -339,6 +348,7 @@ struct DetailView: View {
                 columnRow(layout)
                     .padding(.horizontal, max(0, (contentWidth - 28 - CGFloat(layout.groupWidth)) / 2))
             }
+            .scrollInteraction(model: model, region: "detail-horizontal")
         } else if layout.overflow > 0 {
             // Offscreen preview: ImageRenderer gives a ScrollView no size, so
             // the row is drawn directly (clipped) — real scrolling is verified by

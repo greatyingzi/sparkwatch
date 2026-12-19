@@ -55,24 +55,28 @@ final class AppModel: ObservableObject {
     /// --data-dir 回放：非 nil 时账本从该目录加载，demo 播种跳过（别盖掉真数据），
     /// 且 demo 节点 id 重映射为账本里出现过的真实节点 id。
     let ledgerDirectory: URL?
-    @Published private(set) var energySnapshot: EnergyLedger.Snapshot?
-    @Published private(set) var hourlyWatts: [Double?] = []
-    @Published private(set) var tokenTotals = TokenLedger.Totals(prompt: 0, completion: 0, cached: 0)
-    @Published private(set) var tokenRows: [TokenLedger.ModelRow] = []
+    /// 一拍的全部账本派生值，**一次赋值**发布。原先是十个 @Published 逐个
+    /// 赋值，每个都触发一次 objectWillChange；现在后台 actor 一次算好、这里一次
+    /// 接住，SwiftUI 每个采样只失效一次。
+    @Published private(set) var ledgerProjection = LedgerProjection()
+    var energySnapshot: EnergyLedger.Snapshot? { ledgerProjection.energySnapshot }
+    var hourlyWatts: [Double?] { ledgerProjection.hourlyWatts }
+    var tokenTotals: TokenLedger.Totals { ledgerProjection.tokenTotals }
+    var tokenRows: [TokenLedger.ModelRow] { ledgerProjection.tokenRows }
     /// 按本地日聚合的 token 分量账（14 天），最旧在前。hasData == false 的那天
     /// **没有任何记录**——页面把它画成小竖条：「没记录」不能被画成「测得为零」。
-    @Published private(set) var tokenDaily: [TokenLedger.DailyEntry] = []
+    var tokenDaily: [TokenLedger.DailyEntry] { ledgerProjection.tokenDaily }
     /// 按本地日聚合的能耗（31 天），最旧在前。kwh == nil ⇔ 那天无覆盖。
-    @Published private(set) var energyDaily: [EnergyLedger.DailyEntry] = []
+    var energyDaily: [EnergyLedger.DailyEntry] { ledgerProjection.energyDaily }
     /// 「按天」图当前选中的本地日（yyyy-MM-dd）。UI 可写（DailyBars 的 selection
     /// 经 setTokenDay/setEnergyDay 进来，那里会立即镜像一次详情）。
     @Published var selectedTokenDay: String?
     @Published var selectedEnergyDay: String?
     /// 选中日的详情镜像；未选中时为 nil。选中「今天」时每个刷新 tick 重算，
     /// 面板跟数据一样是活的。
-    @Published private(set) var tokenDayDetail: TokenDayDetail?
-    @Published private(set) var energyDayDetail: EnergyDayDetail?
-    @Published private(set) var events: [WatchEvent] = []
+    var tokenDayDetail: TokenDayDetail? { ledgerProjection.tokenDayDetail }
+    var energyDayDetail: EnergyDayDetail? { ledgerProjection.energyDayDetail }
+    var events: [WatchEvent] { ledgerProjection.events }
     /// Which window the token pages show. The ledger keeps 35 days, so this is a
     /// view choice rather than a data limit.
     @Published var tokenRange: TokenLedger.Range = .today
@@ -127,13 +131,13 @@ final class AppModel: ObservableObject {
     /// Debug/preview only: render a fleet we do not own. Set by --demo-devices.
     private var demoNodes: [NodeSnapshot]?
 
-    func useDemoData(nodeCount: Int) {
+    func useDemoData(nodeCount: Int) async {
         demoNodes = DemoData.snapshots(count: nodeCount)
         nodes = demoNodes ?? []
         // --data-dir 回放：把 demo 节点 id 换成账本里真实出现过的节点 id，
         // 否则机器详情页按 nodeID 取历史会对不上号（舰队级页面不受影响）。
         if ledgerDirectory != nil, !nodes.isEmpty {
-            let fixtureIDs = ledgers.knownNodeIDs()
+            let fixtureIDs = await ledgers.knownNodeIDs()
             if !fixtureIDs.isEmpty {
                 nodes = nodes.enumerated().map { index, node in
                     var remapped = node
@@ -151,10 +155,10 @@ final class AppModel: ObservableObject {
         // 在内存；可写实例铺了就会随 save() 落盘，污染真实账本文件。
         // --data-dir 回放时跳过：真数据已经在账本里，别用合成种子盖掉。
         if ledgers.isReadOnly && ledgerDirectory == nil {
-            ledgers.seedDemoHistory(now: Date())
+            await ledgers.seedDemoHistory(now: Date())
         }
         // demo 模式 refresh() 直接返回，镜像必须在这里补一次，页面才有数据。
-        mirrorLedgers()
+        await mirrorLedgers()
     }
 
     /// CLI/preview only: force a palette without touching stored settings, so
@@ -186,6 +190,87 @@ final class AppModel: ObservableObject {
     private var lastAppliedSampleStamp: Date?
     private var lastAppliedPaused = false
 
+    // MARK: - 滚动期间暂停 UI 刷新
+    //
+    // 样本来自 dashboard 的 1 Hz 遥测流，所以「重拍」实际每秒一次。账本数学搬去
+    // actor 后主线程还剩下一笔固定开销：整个详情窗 / 机器页的 SwiftUI 图重建
+    // （sample 实测 idle 时约 27–40 ms/拍，足够在滚动惯性中丢帧）。滚动本身就是
+    // 主线程上的连续手势，不能让 1 Hz 的重渲染插进来。
+    //
+    // 规则：滚动中照常采集、记账、持久化（数据一条不丢），但把 **UI 赋值** 延后；
+    // 手势停下后只补一次最新快照。多个滚动区域（纵向 / 横向 / 主窗）用 Set 记账，
+    // 任一区域在滚就暂缓；各自 onDisappear 会把自己的区域移除，避免卡死。
+    private var scrollingRegions: Set<String> = []
+    private var pendingSnapshots: [NodeSnapshot]?
+    private var pendingTasks: [ClusterTask]?
+    private var pendingPaused = false
+
+    /// 图表 .task 等异步 UI 写入用它判断当前是否应暂缓落盘到画面。
+    var scrollActive: Bool { !scrollingRegions.isEmpty }
+
+    func setScrolling(_ region: String, active: Bool) {
+        guard active != scrollingRegions.contains(region) else { return }
+        if active {
+            scrollingRegions.insert(region)
+        } else {
+            scrollingRegions.remove(region)
+        }
+        flushPendingAfterScroll()
+    }
+
+    // 滚动检测的第二条通路：onScrollGeometryChange 只在滚动真的改变内容偏移
+    // 时触发（滚轮/触控板/惯性减速都算）。用它兜底 ScrollPhase：即使阶段回调
+    // 不触发，也能从「偏移变化」知道自己正在滚动；250 ms 没有新偏移（手势停下
+    // 或惯性结束）就补齐最后一拍。
+    //
+    // 关键约束：只有 contentSize 不变时的偏移变化才算滚动。数据补拍会让内容变高，
+    // 此时 ScrollView 可能把偏移 clamp 一下——若不排除，会形成
+    // 「补拍 → 内容变高 → 偏移 clamp → 又判定为滚动」的自锁循环。
+    private var scrollLastActivity = Date.distantPast
+    /// 只在滚动期间运行的一个 150 ms 检查 Timer（不是每个滚动事件建一个 Task）。
+    /// 快速滑动 120 Hz 时每帧都 new Task+250 ms sleep 曾是额外的主线程开销；
+    /// 现在每帧只更新日期 + Set 成员，空闲检查由单个 Timer 完成。
+    private var scrollIdleTimer: Timer?
+
+    func noteScrollActivity(_ region: String) {
+        scrollingRegions.insert(region)
+        scrollLastActivity = Date()
+        if scrollIdleTimer == nil {
+            // Timer 默认加在 default runloop mode；滚动进行时若 runloop 在
+            // tracking mode，它会等手势结束回到 default 后再响——那正是空闲检查
+            // 需要的时刻。
+            scrollIdleTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.scrollIdleTick() }
+            }
+        }
+    }
+
+    private func scrollIdleTick() {
+        guard Date().timeIntervalSince(scrollLastActivity) >= 0.25 else { return }
+        scrollIdleTimer?.invalidate()
+        scrollIdleTimer = nil
+        finishScrolling()
+    }
+
+    private func finishScrolling() {
+        scrollingRegions.removeAll()
+        scrollLastActivity = .distantPast
+        scrollIdleTimer?.invalidate()
+        scrollIdleTimer = nil
+        flushPendingAfterScroll()
+    }
+
+    /// 手势停下且缓冲区里有一拍没上屏 → 补一次（只一次，最新快照）。
+    private func flushPendingAfterScroll() {
+        guard scrollingRegions.isEmpty, let pending = pendingSnapshots else { return }
+        let nextTasks = pendingTasks
+        let nextPaused = pendingPaused
+        pendingSnapshots = nil
+        pendingTasks = nil
+        pendingPaused = false
+        Task { await self.applyPendingTick(pending, tasks: nextTasks, paused: nextPaused) }
+    }
+
     func refresh() async {
         if demoNodes != nil { return }   // synthetic fleet: nothing to poll
         // Topology changes only when a deployment starts or stops, which the
@@ -196,25 +281,58 @@ final class AppModel: ObservableObject {
         // and waiting the full interval just delays the task banner for no
         // reason (the topology is derived from cached process tables, so an
         // extra pass is nearly free).
-        var tasksRefreshed = false
+        // 不直接写 tasks：滚动期间 @Published 赋值本身就会触发整窗重绘，
+        // 所以新版任务先随这一拍一起缓冲。
+        var refreshedTasks: [ClusterTask]?
         if tasks.isEmpty || Date().timeIntervalSince(lastTaskRefresh) >= 15 {
             lastTaskRefresh = Date()
-            tasks = await collector.refreshClusterTasks()
-            tasksRefreshed = true
+            refreshedTasks = await collector.refreshClusterTasks()
         }
         let snapshots = await collector.snapshots()
         // **样本闸门**：样本没推进、拓扑没刷新、暂停态没变 → 本拍没有任何新信息，
         // 定时器空转近乎零成本。登录/改名这类动作最多晚一个样本周期（≤ pollSeconds）出现。
         let stamp = snapshots.map { $0.updatedAt }.max()
-        if !tasksRefreshed, stamp == lastAppliedSampleStamp, isPaused == lastAppliedPaused { return }
+        if refreshedTasks == nil, stamp == lastAppliedSampleStamp, isPaused == lastAppliedPaused { return }
         lastAppliedSampleStamp = stamp
         lastAppliedPaused = isPaused
+        // Feed the time series from what the collector already produced — no extra
+        // traffic on the boxes. This hop runs the whole ledger bookkeeping on the
+        // ledger actor, not on the main thread. 滚动期间它也照常跑。
+        await ledgers.record(nodes: snapshots, tasks: refreshedTasks ?? tasks, power: powerEstimate)
+        // 持久化在本拍发布之后排队到账本 actor 上执行：编码 ~250 ms 不再挡
+        // 下一拍的投影，也不占主线程。
+        if !ledgers.isReadOnly {
+            Task { await ledgers.persistIfDue() }
+        }
+        if scrollActive {
+            // 只缓冲最新一拍；中间的旧拍没有必要补——读者看到的是最新数字。
+            pendingSnapshots = snapshots
+            pendingTasks = refreshedTasks
+            pendingPaused = isPaused
+            return
+        }
+        pendingSnapshots = nil
+        pendingTasks = nil
+        if let refreshedTasks { tasks = refreshedTasks }
+        await applyTick(snapshots, paused: isPaused)
+    }
+
+    /// 把手势结束后缓冲的最后一拍送上屏（只赋值一次，避免补帧风暴）。
+    private func applyPendingTick(_ snapshots: [NodeSnapshot], tasks nextTasks: [ClusterTask]?, paused: Bool) async {
+        if let nextTasks { tasks = nextTasks }
+        await applyTick(snapshots, paused: paused)
+    }
+
+    /// 一次 UI 落值：nodes / history / 账本镜像 / 状态栏。账本计算仍是 actor 的活。
+    private func applyTick(_ snapshots: [NodeSnapshot], paused: Bool) async {
         nodes = snapshots
         lastUpdate = Date()
-        // Feed the time series from what the collector already produced — no extra
-        // traffic on the boxes.
-        ledgers.record(nodes: snapshots, tasks: tasks, power: powerEstimate)
-        mirrorLedgers()
+        // 账本镜像只在有页面真正展示它们时才算。状态栏、弹窗、详情窗口都不读
+        // 能耗 / token / 活动账本；主窗没开时跳过这轮查询。预览/CLI 实例
+        // (readOnly) 必须始终镜像，因为 harness 直接读这些属性做断言。
+        if ledgers.isReadOnly || MainWindowManager.shared.isVisible {
+            await mirrorLedgers()
+        }
         for snapshot in snapshots {
             var entry = history[snapshot.id] ?? History()
             if let util = snapshot.gpu.utilPct { entry.util.append(util) }
@@ -225,7 +343,7 @@ final class AppModel: ObservableObject {
             entry.tps = entry.tps.suffix(Self.historyLength)
             history[snapshot.id] = entry
         }
-        if isPaused {
+        if paused {
             statusBarText = "⏸ 已暂停"
             statusBarAttributed = NSAttributedString(
                 string: "⏸ 已暂停",
@@ -302,74 +420,65 @@ final class AppModel: ObservableObject {
 
     // MARK: - Ledger access
 
-    /// internal：RealDataFeeder 投喂后由预览流程显式镜像一次。
-    func mirrorLedgers() {
+    /// 屏上账本镜像。**全部计算都在 LedgerStore actor 上**，这里只是接住结果：
+    /// 原来 10 个查询逐个跑在主线程（sample 实测 ~77 ms/拍），现在是后台 77 ms，
+    /// 主线程一次赋值。
+    func mirrorLedgers() async {
         let now = Date()
-        energySnapshot = ledgers.energy.snapshot(now: now)
-        hourlyWatts = ledgers.energy.hourlyWatts(hours: 24, now: now)
-        tokenTotals = ledgers.tokens.totals(tokenRange, now: now)
-        tokenRows = ledgers.tokens.byModel(tokenRange, now: now)
-        // 存储是 UTC 小时/分钟桶，展示口径是本地日：查询侧重分组（DayQueries）。
-        tokenDaily = ledgers.tokens.daily(days: 14, now: now, timeZone: .current)
-        energyDaily = ledgers.energy.daily(days: 31, now: now, timeZone: .current)
-        // 选中日的详情每 tick 重算：「今天」的柱是活数据，详情必须跟着活。
-        // 未选中时置 nil，别让上一次的详情在取消选择后还挂着。
-        tokenDayDetail = selectedTokenDay.flatMap {
-            ledgers.tokens.dayDetail(day: $0, timeZone: .current)
-        }
-        energyDayDetail = selectedEnergyDay.flatMap {
-            ledgers.energy.dayDetail(day: $0, timeZone: .current)
-        }
-        events = ledgers.events.recent(limit: 80)
-    }
-
-    /// 选中/取消某天（nil = 取消）。**立即镜像一次**：详情面板要和点击同帧出现，
-    /// 不能等下一个刷新 tick——demo/预览实例根本没有下一个 tick。
-    func setTokenDay(_ day: String?) {
-        guard day != selectedTokenDay else { return }
-        selectedTokenDay = day
-        mirrorLedgers()
-    }
-
-    func setEnergyDay(_ day: String?) {
-        guard day != selectedEnergyDay else { return }
-        selectedEnergyDay = day
-        mirrorLedgers()
-    }
-
-    func setTokenRange(_ range: TokenLedger.Range) {
-        tokenRange = range
-        mirrorLedgers()
-    }
-
-    /// Recent GPU samples for one machine, for the history chart.
-    func historyPoints(for nodeID: UUID, window: TimeInterval) -> [GpuHistory.Point] {
-        ledgers.history.points(nodeID: nodeID, window: window, now: Date())
-    }
-
-    /// The same series resampled into a fixed number of buckets (nil = no data in
-    /// that bucket, which is how a gap in coverage stays visible instead of being
-    /// drawn as a straight line). `utilLow`/`utilHigh` are the per-bucket extremes —
-    /// the chart draws them as an envelope, because on this hardware utilisation
-    /// swings 95 % ↔ 0 % within a single bucket.
-    func binnedHistory(for nodeID: UUID, window: TimeInterval, buckets: Int = 200)
-        -> (util: [Double?], power: [Double?], temp: [Double?],
-            utilLow: [Double?], utilHigh: [Double?],
-            maxUtil: Double?, maxPower: Double?, maxTemp: Double?)
-    {
-        GpuHistory.binned(
-            historyPoints(for: nodeID, window: window),
-            into: buckets, window: window, now: Date()
+        let range = tokenRange
+        let tokenDay = selectedTokenDay
+        let energyDay = selectedEnergyDay
+        ledgerProjection = await ledgers.projection(
+            tokenRange: range, selectedTokenDay: tokenDay, selectedEnergyDay: energyDay,
+            now: now
         )
     }
 
-    /// How much history actually exists for this machine, in seconds (capped at the
-    /// ring's own 8 h). The chart uses it to zoom the x-axis to the data instead of
-    /// drawing a mostly-empty canvas for the first half hour after a launch.
-    func historySpan(for nodeID: UUID) -> TimeInterval {
-        let points = ledgers.history.points(nodeID: nodeID, window: 8 * 3600, now: Date())
-        guard let oldest = points.first?.at, let newest = points.last?.at else { return 0 }
-        return max(0, newest.timeIntervalSince(oldest))
+    /// 选中/取消某天（nil = 取消）。点柱后在后台立即镜像一次：不用等下一个刷新 tick，
+    /// 主线程只挂起等待 actor 的结果。
+    func setTokenDay(_ day: String?) async {
+        guard day != selectedTokenDay else { return }
+        selectedTokenDay = day
+        await mirrorLedgers()
+    }
+
+    func setEnergyDay(_ day: String?) async {
+        guard day != selectedEnergyDay else { return }
+        selectedEnergyDay = day
+        await mirrorLedgers()
+    }
+
+    func setTokenRange(_ range: TokenLedger.Range) async {
+        guard range != tokenRange else { return }
+        tokenRange = range
+        await mirrorLedgers()
+    }
+
+    /// Recent GPU samples for one machine (CLI/preview diagnostics).
+    func historyPoints(for nodeID: UUID, window: TimeInterval) async -> [GpuHistory.Point] {
+        await ledgers.historyPoints(nodeID: nodeID, window: window, now: Date())
+    }
+
+    /// GPU 历史图的完整展示数据：后台完成 `historySpan / binned / movingAverage`。
+    /// 视图在 `.task` 里 await 它，body 不再做计算。
+    func chartSeries(for nodeID: UUID, requested: TimeInterval) async -> GpuChartSeries {
+        await ledgers.chartSeries(nodeID: nodeID, requested: requested, now: Date())
+    }
+
+    /// 离屏预览 harness 预热的图表缓存（真机窗口不走这里，走 .task）。
+    private var chartCache: [UUID: GpuChartSeries] = [:]
+    func cachedChart(for nodeID: UUID, requested: TimeInterval) -> GpuChartSeries? {
+        guard let cached = chartCache[nodeID], cached.requested == requested else { return nil }
+        return cached
+    }
+    func warmChartCache(requested: TimeInterval = 1800) async {
+        var cache: [UUID: GpuChartSeries] = [:]
+        for node in nodes {
+            cache[node.id] = await ledgers.chartSeries(
+                nodeID: node.id, requested: requested, now: Date()
+            )
+        }
+        chartCache = cache
     }
 
     /// Change the palette from anywhere (palette command, settings window).
@@ -380,13 +489,13 @@ final class AppModel: ObservableObject {
         await apply(settings: settings)
     }
 
-    func noteAction(_ message: String, severity: WatchEvent.Severity = .info, kind: String, node: NodeSnapshot? = nil) {
-        ledgers.note(message, severity: severity, kind: kind, node: node)
-        mirrorLedgers()
+    func noteAction(_ message: String, severity: WatchEvent.Severity = .info, kind: String, node: NodeSnapshot? = nil) async {
+        await ledgers.note(message, severity: severity, kind: kind, node: node)
+        await mirrorLedgers()
     }
 
-    func saveLedgers() {
-        ledgers.save(force: true)
+    func saveLedgers() async {
+        await ledgers.save(force: true)
     }
 
     /// The one-line glance. Every element is decided in `StatusBarText` (pure,

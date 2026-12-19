@@ -56,6 +56,9 @@ final class MainWindowManager {
         guard let window else { return }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        // Ledger mirrors are skipped while no ledger page is visible; on open,
+        // fill them immediately instead of waiting up to one sample period.
+        Task { await model.refresh() }
     }
 
     func close() { window?.close() }
@@ -85,6 +88,12 @@ final class MainWindowManager {
                 NSApp.sendAction(#selector(AppDelegate.openSettingsFromMenu), to: nil, from: nil)
             })
         )
+        // 不要在每次 AppKit 约束更新时重算整棵 SwiftUI 树的 min/max 尺寸。滚动
+        // 时 NSHostingView.updateConstraints() 每帧调用 updateWindowContentSizeExtrema
+        // → ViewRendererHost.sizeThatFits → 整页布局（20 s sample 实测 5.3 s 主线程，
+        // 'ScrollViewUtilities.sizeThatFits' 全部从这里来）。窗口尺寸已经由下面的
+        // window.minSize / setContentSize 明确给出，不需要 SwiftUI 反向测量。
+        hosting.sizingOptions = []
         let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let size = NSSize(
@@ -161,7 +170,18 @@ struct MainWindowView: View {
     @ViewBuilder
     private var page: some View {
         if scrolls {
-            ScrollView { pageContent }
+            // **隔离滚动视图与父级布局**：SwiftUI ScrollView 的滚动偏移变化会失效它自己的
+            // LayoutComputer；若父级 StackLayout 直接拥有它，父级会每帧重新 prioritise
+            // 子项并调用 ScrollViewLayoutComputer.sizeThatFits → 整页内容重新测高。
+            // 实测 macOS 15 快速滚动时这笔账占主线程 ~74%（ScrollViewUtilities.
+            // sizeThatFits 9 s / 20 s）。用 GeometryReader 做固定尺寸隔离层：父级只需量
+            // GeometryReader（返回 proposal，不查子树的理想尺寸），里面的 ScrollView
+            // 拿到精确 frame，滚动偏移变化就不会再触发整页 sizeThatFits。
+            GeometryReader { proxy in
+                ScrollView { pageContent }
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+                    .scrollInteraction(model: model, region: "main-window")
+            }
         } else {
             pageContent
         }
@@ -742,7 +762,7 @@ struct MachinePage: View {
                     config: model.nodeConfigs.first { $0.name == node.name || $0.sshHost == node.host },
                     palette: palette
                 ) { message in
-                    model.noteAction(message, severity: .warn, kind: "node.shutdown", node: node)
+                    Task { await model.noteAction(message, severity: .warn, kind: "node.shutdown", node: node) }
                 }
                 Button("并排对比") {
                     DetailWindowManager.shared.show(model: model, focusing: node.id)

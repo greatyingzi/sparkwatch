@@ -50,30 +50,48 @@ struct GpuHistoryChart: View {
     }
 
     @State private var span: Span = .thirtyMinutes
+    /// 后台算好的整份图表数据。body 只装配它；缺省是「还在载入」。
+    @State private var chart: GpuChartSeries?
+    /// chart 对应的 span；切换 span 后旧数据不冒充新跨度。
+    @State private var loadedSpan: Span?
+
+    private struct LoadKey: Equatable {
+        var nodeID: UUID
+        var span: Span
+        var tick: Date
+    }
+
+    init(model: AppModel, nodeID: UUID, palette: Palette) {
+        self.model = model
+        self.nodeID = nodeID
+        self.palette = palette
+        // 离屏预览（ImageRenderer）不运行 .task；预览 harness 会先预热缓存，
+        // 让首帧直接用后台算好的图表，截图仍与真实窗口一致。
+        let cached = model.cachedChart(for: nodeID, requested: Span.thirtyMinutes.seconds)
+        _span = State(initialValue: .thirtyMinutes)
+        _chart = State(initialValue: cached)
+        _loadedSpan = State(initialValue: cached == nil ? nil : .thirtyMinutes)
+    }
 
     var body: some View {
-        // 一次求值只算一遍：几何、分桶、平滑。鼠标移动**不再触碰这里的任何
-        // 计算**——悬停状态与绘制全部下沉到 GpuCrosshairOverlay；这里的重跑
-        // 只由模型刷新（约 2 s 一拍）与 span 切换触发。
-        let available = model.historySpan(for: nodeID)
-        let scale = GpuChartScale.resolve(requested: span.seconds, available: available)
-        let data = model.binnedHistory(for: nodeID, window: scale.window, buckets: scale.buckets)
-        let radius = max(2, min(8, scale.buckets / 40))
-        let smooth = (
-            util: ChartSmoothing.movingAverage(data.util, radius: radius),
-            power: ChartSmoothing.movingAverage(data.power, radius: radius),
-            temp: ChartSmoothing.movingAverage(data.temp, radius: radius)
-        )
+        // **body 不再做任何历史计算。** 几何/分桶/平滑全部由 LedgerStore actor
+        // 完成（AppModel.chartSeries），这里只读 @State 缓存并在 .task 里 await。
+        // 这样 2 s 一次的刷新只会异步替换图表数据，不会在主线程重扫 1.9 万点。
+        let shown = loadedSpan == span ? chart : nil
         return VStack(alignment: .leading, spacing: 0) {
-            header(zoomed: scale.zoomed, availableSeconds: available)
-            GpuChartCanvas(
-                series: data, smooth: smooth, palette: palette,
-                window: scale.window, buckets: scale.buckets,
-                bucketSeconds: scale.bucketSeconds
-            )
-            .padding(.top, 14)
-            footer(data, bucketSeconds: scale.bucketSeconds)
-                .padding(.top, 12)
+            header(zoomed: shown?.zoomed ?? false, availableSeconds: shown?.available ?? 0)
+            if let shown {
+                GpuChartCanvas(
+                    series: shown.series, smooth: shown.smooth, palette: palette,
+                    window: shown.window, buckets: shown.buckets,
+                    bucketSeconds: shown.bucketSeconds
+                )
+                .padding(.top, 14)
+                footer(shown.series, bucketSeconds: shown.bucketSeconds)
+                    .padding(.top, 12)
+            } else {
+                loadingPlaceholder
+            }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 16)
@@ -85,6 +103,31 @@ struct GpuHistoryChart: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(palette.border, lineWidth: 1)
         )
+        .task(id: LoadKey(nodeID: nodeID, span: span, tick: model.lastUpdate)) {
+            await loadChart()
+        }
+    }
+
+    private var loadingPlaceholder: some View {
+        VStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            Text("正在载入 GPU 历史…")
+                .font(.system(size: 11, design: .rounded))
+                .foregroundStyle(palette.mutedStrong)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: GpuChartLayout.totalHeight)
+    }
+
+    private func loadChart() async {
+        let requested = span.seconds
+        let result = await model.chartSeries(for: nodeID, requested: requested)
+        // 任务在跨度切换/窗口关闭时可能已被取消；迟到的旧跨度结果不能覆盖新状态。
+        // 滚动中的迟到结果同样不能上屏：它会触发一次整图重绘，打断手势；手势停下后
+        // AppModel 会更新 lastUpdate，task(id:) 自然重跑并拿到新数据。
+        guard !Task.isCancelled, span.seconds == requested, !model.scrollActive else { return }
+        chart = result
+        loadedSpan = span
     }
 
     // MARK: - 页眉与终端分段框

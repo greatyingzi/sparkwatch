@@ -144,13 +144,6 @@ struct PulseDots: View {
     }
 }
 
-struct CardHeightKey: PreferenceKey {
-    static let defaultValue: [UUID: CGFloat] = [:]
-    static func reduce(value: inout [UUID: CGFloat], nextValue: () -> [UUID: CGFloat]) {
-        value.merge(nextValue(), uniquingKeysWith: { max($0, $1) })
-    }
-}
-
 struct NodeCard: View {
     var snapshot: NodeSnapshot
     var history: AppModel.History
@@ -214,11 +207,9 @@ struct NodeCard: View {
             }
         }
         .padding(Theme.gutter - 2)
-        .background(
-            GeometryReader { proxy in
-                Color.clear.preference(key: CardHeightKey.self, value: [snapshot.id: proxy.size.height])
-            }
-        )
+        // 这里不再挂 CardHeightKey preference：没有任何视图读它，但每一张卡每次
+        // 布局都会用 GeometryReader 量高并向上传播一次。详情窗口（以及每 2 s 的
+        // 重渲染）因此省掉一整轮无用的 preference 合并。
         .frame(maxWidth: .infinity, minHeight: height, alignment: .topLeading)
         .background(
             RoundedRectangle(cornerRadius: 13, style: .continuous).fill(palette.card)
@@ -979,7 +970,7 @@ struct PopoverView: View {
                 palette: palette
             ) { message in
                 if let message {
-                    model.noteAction(message, severity: .warn, kind: "node.shutdown", node: node)
+                    Task { await model.noteAction(message, severity: .warn, kind: "node.shutdown", node: node) }
                 }
             }
         }

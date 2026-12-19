@@ -90,6 +90,95 @@ final class SettingsModel: ObservableObject {
         busy = nil
     }
 
+    // MARK: - DGX 频率控制（立即生效）
+
+    struct FrequencyDraft: Equatable {
+        /// nil = 保持 DGX 当前 governor（不隐式默认成 schedutil）。
+        var cpuMode: FrequencyControl.CPUMode?
+        var cpuCapText: String = ""
+        var gpuClockText: String = ""
+    }
+
+    @Published var frequencySupport: [UUID: FrequencyControl.Support] = [:]
+    @Published var frequencyDrafts: [UUID: FrequencyDraft] = [:]
+    @Published var frequencyStatus: [UUID: String] = [:]
+    @Published private(set) var frequencyBusy: Set<UUID> = []
+    @Published private(set) var frequencyProbing = false
+
+    /// 打开设置窗时探测一次。两台机器串行探测也就几秒；不阻塞 UI（await 挂起主线程）。
+    func loadFrequencies() async {
+        guard !frequencyProbing else { return }
+        frequencyProbing = true
+        defer { frequencyProbing = false }
+        for node in settings.nodes where !node.sshHost.isEmpty {
+            let support = await FrequencyControl.support(user: node.sshUser, host: node.sshHost)
+            frequencySupport[node.id] = support
+            // 初稿不预选任何模式：只把「保持当前」作为默认，界面上的“当前设定”
+            // 直接来自刚探测到的 DGX 实际 governor / 上限 / GPU 时钟。
+            if frequencyDrafts[node.id] == nil {
+                frequencyDrafts[node.id] = FrequencyDraft()
+            }
+            frequencyStatus[node.id] = support.note
+        }
+    }
+
+    func applyFrequency(_ nodeID: UUID) async {
+        guard let node = settings.nodes.first(where: { $0.id == nodeID }), !node.sshHost.isEmpty else { return }
+        guard !frequencyBusy.contains(nodeID) else { return }
+        let draft = frequencyDrafts[nodeID] ?? FrequencyDraft()
+        let capText = draft.cpuCapText.trimmingCharacters(in: .whitespaces)
+        let gpuText = draft.gpuClockText.trimmingCharacters(in: .whitespaces)
+        var cap: Int?
+        var gpu: Int?
+        if !capText.isEmpty {
+            guard let value = Int(capText), (300...4000).contains(value) else {
+                frequencyStatus[nodeID] = "CPU 上限需为 300–4000 的整数 MHz"
+                return
+            }
+            cap = value
+        }
+        if !gpuText.isEmpty {
+            let max = frequencySupport[nodeID]?.gpuMaxSM ?? 3003
+            guard let value = Int(gpuText), (100...max).contains(value) else {
+                frequencyStatus[nodeID] = "GPU 锁频需为 100–\(max) 的整数 MHz"
+                return
+            }
+            gpu = value
+        }
+        frequencyBusy.insert(nodeID)
+        frequencyStatus[nodeID] = "正在应用…"
+        let outcome = await FrequencyControl.apply(
+            user: node.sshUser, host: node.sshHost,
+            request: FrequencyControl.Request(cpuMode: draft.cpuMode, cpuCapMHz: cap, gpuClockMHz: gpu)
+        )
+        frequencyStatus[nodeID] = outcome.message
+        if outcome.ok {
+            let support = await FrequencyControl.support(user: node.sshUser, host: node.sshHost)
+            frequencySupport[nodeID] = support
+            // 应用成功后，模式选择回到“保持当前”，当前已生效的值由上面的
+            // 实际探测结果展示（不把「刚点过的按钮」误当成当前设定）。
+            var updated = frequencyDrafts[nodeID] ?? FrequencyDraft()
+            updated.cpuMode = nil
+            frequencyDrafts[nodeID] = updated
+        }
+        frequencyBusy.remove(nodeID)
+    }
+
+    func resetFrequency(_ nodeID: UUID) async {
+        guard let node = settings.nodes.first(where: { $0.id == nodeID }), !node.sshHost.isEmpty else { return }
+        guard !frequencyBusy.contains(nodeID) else { return }
+        frequencyBusy.insert(nodeID)
+        frequencyStatus[nodeID] = "正在恢复默认…"
+        let outcome = await FrequencyControl.reset(user: node.sshUser, host: node.sshHost)
+        frequencyStatus[nodeID] = outcome.message
+        if outcome.ok {
+            let support = await FrequencyControl.support(user: node.sshUser, host: node.sshHost)
+            frequencySupport[nodeID] = support
+            frequencyDrafts[nodeID] = FrequencyDraft()
+        }
+        frequencyBusy.remove(nodeID)
+    }
+
     func setPausedFromSettings(_ paused: Bool) async {
         await onPauseChange(paused)
     }
@@ -132,11 +221,16 @@ struct SettingsView: View {
         .frame(width: 600)
         .frame(height: previewMode ? nil : 520)
         .background(Color(nsColor: .windowBackgroundColor))
+        // 非预览模式在窗口打开时探测一次 DGX 频率能力（只读；SSH 在后台线程）。
+        .task {
+            if !previewMode { await model.loadFrequencies() }
+        }
     }
 
     private var sections: some View {
         VStack(alignment: .leading, spacing: 18) {
             machinesSection
+            frequencySection
             statusBarSection
             appearanceSection
             samplingSection
@@ -190,6 +284,38 @@ struct SettingsView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+        }
+    }
+
+    // MARK: - DGX frequency control
+
+    private var frequencySection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                SectionTitle("DGX 频率控制")
+                Spacer()
+                if model.frequencyProbing {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Button("重新探测") { Task { await model.loadFrequencies() } }
+                        .controlSize(.small)
+                }
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                Text("立即生效；重启后恢复默认（不做开机保留）。CPU 上限自动按各组硬件上限 clamp；GPU 锁频留空 = 不改，“恢复默认” = nvidia-smi -rgc。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                ForEach(model.settings.nodes) { node in
+                    FrequencyNodeEditor(model: model, node: node)
+                }
+                if model.settings.nodes.isEmpty {
+                    Text("还没有机器").font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(cardBackground)
         }
     }
 
@@ -589,6 +715,153 @@ private struct LabeledRow<Content: View>: View {
                 .frame(width: 58, alignment: .trailing)
             content
         }
+    }
+}
+
+/// 一台 DGX 的频率控制行：CPU governor / 上限、GPU 锁频、应用与恢复默认。
+private struct FrequencyNodeEditor: View {
+    @ObservedObject var model: SettingsModel
+    var node: NodeConfig
+
+    private var support: FrequencyControl.Support? { model.frequencySupport[node.id] }
+    private var status: String? { model.frequencyStatus[node.id] }
+    private var busy: Bool { model.frequencyBusy.contains(node.id) }
+
+    private func binding<T>(_ keyPath: WritableKeyPath<SettingsModel.FrequencyDraft, T>) -> Binding<T> {
+        Binding(
+            get: { (model.frequencyDrafts[node.id] ?? SettingsModel.FrequencyDraft())[keyPath: keyPath] },
+            set: { value in
+                var draft = model.frequencyDrafts[node.id] ?? SettingsModel.FrequencyDraft()
+                draft[keyPath: keyPath] = value
+                model.frequencyDrafts[node.id] = draft
+            }
+        )
+    }
+
+    private func gigahertz(_ kHz: Int) -> String {
+        String(format: "%.2f", Double(kHz) / 1_000_000)
+    }
+
+    /// 从刚探测到的 DGX 实际值生成「当前设定」摘要（不是本应用的默认值）。
+    private func summary(_ support: FrequencyControl.Support) -> String {
+        let clusters = support.clusters.map {
+            "\($0.coreCount)核 上限 \(gigahertz($0.currentMaxKHz))/硬顶 \(gigahertz($0.hardwareMaxKHz)) GHz"
+        }.joined(separator: " · ")
+        var governors: [String] = []
+        for policy in support.policies where !governors.contains(policy.governor) {
+            governors.append(policy.governor)
+        }
+        let governor = governors.isEmpty ? "-" : governors.joined(separator: " / ")
+        let caps = support.clusters.isEmpty
+            ? "-"
+            : support.clusters.map { String($0.currentMaxKHz / 1000) }.joined(separator: " / ")
+        let gpu = "GPU 实测 SM \(support.gpuCurrentSM.map(String.init) ?? "-") MHz"
+            + "（最大 \(support.gpuMaxSM.map(String.init) ?? "-")）"
+        let apps = support.gpuAppGraphics.map { " · Apps \($0)" } ?? ""
+        return "当前设定：CPU \(governor) · 上限 \(caps) MHz · \(clusters) · boost \(support.boostEnabled ? "开" : "关")\n\(gpu)\(apps)"
+    }
+
+    private func currentCapText(_ support: FrequencyControl.Support) -> String {
+        support.clusters.isEmpty
+            ? "-"
+            : support.clusters.map { String($0.currentMaxKHz / 1000) }.joined(separator: "/")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(node.name).font(.system(size: 12, weight: .semibold))
+                Text(node.sshHost).font(.system(size: 10, design: .monospaced)).foregroundStyle(.tertiary)
+                Spacer()
+                if busy { ProgressView().controlSize(.mini) }
+            }
+            if node.sshHost.isEmpty {
+                Text("未配置 SSH 主机，无法控制频率").font(.system(size: 10)).foregroundStyle(.secondary)
+            } else if let support {
+                Text(summary(support))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("CPU 模式未选择 = 保持 DGX 当前 governor；GPU 锁频值 nvidia-smi 不回读，上面显示的是实测当前 SM 时钟。")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if support.sudoAvailable {
+                    if support.canControlCPU {
+                        LabeledRow("CPU 模式") {
+                            Picker("", selection: binding(\.cpuMode)) {
+                                Text("保持当前（\(support.clusters.first?.governor ?? "-")）")
+                                    .tag(FrequencyControl.CPUMode?.none)
+                                ForEach(FrequencyControl.CPUMode.allCases, id: \.self) { mode in
+                                    Text(mode.label).tag(FrequencyControl.CPUMode?.some(mode))
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 300)
+                        }
+                        LabeledRow("CPU 上限") {
+                            HStack(spacing: 6) {
+                                TextField("不改（当前 \(currentCapText(support))）", text: binding(\.cpuCapText))
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 130)
+                                Text("MHz · 留空=保持当前 · 超过当前上限时自动开 boost")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    } else {
+                        Text("CPU 频率接口不可用（没有读到 cpufreq policy）")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                    if support.canControlGPU {
+                        LabeledRow("GPU 锁频") {
+                            HStack(spacing: 6) {
+                                TextField("不改（自动）", text: binding(\.gpuClockText))
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 76)
+                                Text("MHz · 100–\(support.gpuMaxSM ?? 3003) · 空=不改 · 重启复位")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                    } else {
+                        Text("GPU 时钟接口不可用（读不到 nvidia-smi 时钟）")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 8) {
+                        Button("应用") { Task { await model.applyFrequency(node.id) } }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(busy)
+                        Button("恢复默认") { Task { await model.resetFrequency(node.id) } }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(busy)
+                        Spacer()
+                        if let status {
+                            Text(status)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.trailing)
+                        }
+                    }
+                } else {
+                    Text(support.note)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Text(model.frequencyProbing
+                     ? "正在探测频率能力…"
+                     : "尚未探测（打开设置窗后自动读取；可点上面的“重新探测”）")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.vertical, 4)
     }
 }
 

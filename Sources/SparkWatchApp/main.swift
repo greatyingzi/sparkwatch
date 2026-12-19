@@ -14,6 +14,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var popover = NSPopover()
     private var model: AppModel!
     private var timer: Timer?
+    /// 诊断用（--scroll-test）：合成滚动暂停，用来测滚动期 UI 延后是否真的消掉重绘。
+    private var scrollTestTimer: Timer?
+    private var scrollTestActive = false
+    /// 诊断用（--scroll-drive）：程序化驱动主窗机器页的 NSScrollView 上下滚动，
+    /// 用于在没有可注入手势的环境下复测滚动布局开销（sample 的主线程 profile）。
+    private var scrollDriveTimer: Timer?
+    private var scrollDriveViews: [NSScrollView] = []
+    private var scrollDriveStart: CFAbsoluteTime = 0
+    private var scrollDriveSendEvents = false
     private var hosting: NSHostingController<PopoverView>!
     private var settingsWindow: NSWindow?
     private var keyMonitor: Any?
@@ -89,7 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             if let demoCount {
                 // Synthetic fleet: lets the layout be checked at N machines we
                 // do not own before shipping to people who have them.
-                model.useDemoData(nodeCount: demoCount)
+                await model.useDemoData(nodeCount: demoCount)
                 updateTitleAndSize()
                 applyThemeAppearance()
                 if CommandLine.arguments.contains("--detail") {
@@ -100,6 +109,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             await model.start()
             updateTitleAndSize()
             applyThemeAppearance()
+            if CommandLine.arguments.contains("--scroll-drive"), let node = model.nodes.first {
+                // 打开主窗的机器详情页（gf 实测卡顿就在这里），稍后程序化滚动它。
+                MainWindowManager.shared.show(model: model, focusing: node.id)
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(2))
+                    self?.startScrollDrive()
+                }
+            }
             if CommandLine.arguments.contains("--detail") {
                 DetailWindowManager.shared.show(model: model)
             }
@@ -148,6 +165,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.updateTitleAndSize()
             }
         }
+        if CommandLine.arguments.contains("--scroll-test") {
+            // 诊断开关：每秒在「模拟滚动中 / 滚动结束」之间切换，走的就是真实的
+            // AppModel.setScrolling 路径；配合 sample 验证滚动期不再重绘整窗。
+            scrollTestTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.scrollTestActive.toggle()
+                    self.model.setScrolling("scroll-test", active: self.scrollTestActive)
+                }
+            }
+        }
         healStatusItemPlacement()
     }
 
@@ -172,16 +200,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    /// 诊断 --scroll-drive：找到主窗里的 NSScrollView，以 60 Hz 三角波上下滚动
+    /// 文档视图。走的就是用户滚动时 AppKit/NSScrollView 的同一条路径。
+    private func startScrollDrive() {
+        guard let window = NSApp.windows.first(where: { $0.title == "SparkWatch" }) else {
+            print("scroll-drive: no SparkWatch window")
+            return
+        }
+        var found: [NSScrollView] = []
+        func walk(_ view: NSView) {
+            if let scrollView = view as? NSScrollView { found.append(scrollView) }
+            for sub in view.subviews { walk(sub) }
+        }
+        if let root = window.contentView { walk(root) }
+        scrollDriveViews = found.filter {
+            guard let doc = $0.documentView else { return false }
+            return doc.bounds.height > $0.contentView.bounds.height + 20
+        }
+        print("scroll-drive: window=\(window.frame.size.width)x\(window.frame.size.height) scrollViews=\(found.count) scrollable=\(scrollDriveViews.count) docHeights=\(scrollDriveViews.map { $0.documentView?.bounds.height ?? -1 })")
+        guard !scrollDriveViews.isEmpty else { return }
+        // 默认用 clip.scroll 驱动；--scroll-drive-events 则合成真正的滚轮 NSEvent
+        // 发给窗口，走用户滚动的同一条 SwiftUI ScrollView 路径（--scroll-drive 的
+        // clip 滚动不会触发 SwiftUI 的滚动偏移属性失效，测不到 macOS 15 的那笔
+        // ScrollViewUtilities.sizeThatFits）。
+        scrollDriveSendEvents = CommandLine.arguments.contains("--scroll-drive-events")
+        // 不手动暂停：程序化滚动同样会触发 onScrollGeometryChange，让真实的滚动检测
+        // 逻辑自己把 UI 刷新暂停掉（顺带验证这条检测通路）。
+        scrollDriveStart = CFAbsoluteTimeGetCurrent()
+        scrollDriveTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tickScrollDrive() }
+        }
+    }
+
+    private func tickScrollDrive() {
+        let elapsed = CFAbsoluteTimeGetCurrent() - scrollDriveStart
+        let cycle = 4.0
+        let phase = elapsed.truncatingRemainder(dividingBy: cycle) / cycle
+        // 0 → 1 → 0 的三角波（来回滑动，跟用户描述一致）。
+        let fraction = phase < 0.5 ? phase * 2 : (1 - phase) * 2
+        if scrollDriveSendEvents, let window = NSApp.windows.first(where: { $0.title == "SparkWatch" }) {
+            // 合成滚轮事件并交给窗口：CG 屏幕坐标原点在左上，AppKit 窗口 frame 在左下。
+            let screenHeight = NSScreen.main?.frame.height ?? 0
+            let point = CGPoint(x: window.frame.midX, y: screenHeight - window.frame.midY)
+            let wheel: Int32 = (Int(elapsed * 60) % 120 < 60) ? -12 : 12
+            if let cg = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: wheel, wheel2: 0, wheel3: 0) {
+                cg.location = point
+                if let event = NSEvent(cgEvent: cg) {
+                    window.sendEvent(event)
+                }
+            }
+            return
+        }
+        for scrollView in scrollDriveViews {
+            guard let documentView = scrollView.documentView else { continue }
+            let clip = scrollView.contentView
+            let maxY = max(0, documentView.bounds.height - clip.bounds.height)
+            clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: maxY * fraction))
+            scrollView.reflectScrolledClipView(clip)
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
+        scrollTestTimer?.invalidate()
+        scrollDriveTimer?.invalidate()
         // A duplicate copy terminates itself inside `applicationDidFinishLaunching` (the
         // single-instance guard), long before a model exists. Without this guard,
         // `model.saveLedgers()` force-unwrapped nil and the duplicate died with SIGTRAP
         // — a crash report instead of a quiet exit (measured 2026-10-11 22:07:37).
         guard let model else { return }
         // Flush the ledgers: 8 h of GPU history and 35 days of token accounting are
-        // exactly the kind of state that should survive a quit.
-        model.saveLedgers()
+        // exactly the kind of state that should survive a quit. `LedgerStore` is an
+        // actor now, so encode/write must hop off-main; a semaphore blocks only the
+        // terminating main thread until the actor reports it has written the files.
+        let ledgers = model.ledgers
+        let flushed = DispatchSemaphore(value: 0)
+        Task.detached(priority: .utility) {
+            await ledgers.save(force: true)
+            flushed.signal()
+        }
+        flushed.wait()
         let collector = model.collector
         Task.detached { await collector.stop() }
     }
@@ -394,7 +492,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 defer: false
             )
             window.title = "SparkWatch 设置"
-            window.contentViewController = NSHostingController(rootView: SettingsView(model: settingsModel))
+            let settingsHosting = NSHostingController(rootView: SettingsView(model: settingsModel))
+            settingsHosting.sizingOptions = []
+            window.contentViewController = settingsHosting
+            // sizingOptions=[] 关掉了 SwiftUI 的自动窗口定尺寸；不给明确 content size 时
+            // AppKit 会把这个窗口缩成 0×0（用户点“设置”只听到没反应，实际窗口在但不可见）。
+            // 明确设为 SettingsView 的 600×520（原来由 SwiftUI 自动量出来）。
+            window.setContentSize(NSSize(width: 600, height: 520))
             window.isReleasedWhenClosed = false
             window.center()
             window.makeKeyAndOrderFront(nil)
@@ -587,6 +691,43 @@ let application = NSApplication.shared
 // cannot be screenshotted reliably (it lives in the menu bar, and a transient
 // popover closes on its own), so this is how the readout is verified from a
 // terminal — and how a change to the presets is reviewed in one shot.
+// DGX frequency diagnostics (read-only probe, plus a same-value apply and a factory reset
+// used to verify the sudo/heredoc plumbing without changing the boxes' clocks).
+if CommandLine.arguments.contains("--print-frequency")
+    || CommandLine.arguments.contains("--apply-frequency-noop-test")
+    || CommandLine.arguments.contains("--reset-frequency-test")
+{
+    application.setActivationPolicy(.accessory)
+    Task {
+        let settings = SettingsStore.load()
+        for node in settings.nodes where !node.sshHost.isEmpty {
+            let support = await FrequencyControl.support(user: node.sshUser, host: node.sshHost)
+            print("freq \(node.name) host=\(node.sshHost) sudo=\(support.sudoAvailable)"
+                + " boost=\(support.boostEnabled) policies=\(support.policies.count)"
+                + " gpu=\(support.gpuCurrentSM.map(String.init) ?? "-")/\(support.gpuMaxSM.map(String.init) ?? "-")"
+                + " note=\(support.note)")
+            for cluster in support.clusters {
+                print("  cluster cores=\(cluster.coreCount) hard=\(cluster.hardwareMinKHz)-\(cluster.hardwareMaxKHz)"
+                    + " curMax=\(cluster.currentMaxKHz) gov=\(cluster.governor)")
+            }
+            if CommandLine.arguments.contains("--apply-frequency-noop-test") {
+                let outcome = await FrequencyControl.apply(
+                    user: node.sshUser, host: node.sshHost,
+                    request: FrequencyControl.Request(cpuMode: .auto)
+                )
+                print("  apply-same-governor ok=\(outcome.ok) msg=\(outcome.message)")
+            }
+            if CommandLine.arguments.contains("--reset-frequency-test") {
+                let outcome = await FrequencyControl.reset(user: node.sshUser, host: node.sshHost)
+                print("  reset ok=\(outcome.ok) msg=\(outcome.message)")
+            }
+        }
+        exit(0)
+    }
+    application.run()
+    exit(0)
+}
+
 if CommandLine.arguments.contains("--print-status") {
     let demoCount = CommandLine.arguments.firstIndex(of: "--demo-devices").flatMap { position in
         position + 1 < CommandLine.arguments.count ? Int(CommandLine.arguments[position + 1]) : nil
@@ -595,7 +736,7 @@ if CommandLine.arguments.contains("--print-status") {
     Task { @MainActor in
         let model = AppModel(collector: ClusterCollector(), readOnlyLedgers: true, ledgerDirectory: previewDataDir())
         if let demoCount {
-            model.useDemoData(nodeCount: demoCount)
+            await model.useDemoData(nodeCount: demoCount)
         } else {
             await model.start()
             // Just wait out the first slow (SSH) probe on every machine. Trying to
@@ -764,25 +905,21 @@ if CommandLine.arguments.contains("--print-chart") {
             print("没有可用的机器")
             exit(1)
         }
-        let available = model.historySpan(for: node.id)
-        let scale = GpuChartScale.resolve(requested: requested, available: available)
-        let series = model.binnedHistory(
-            for: node.id, window: scale.window, buckets: scale.buckets
-        )
+        let chart = await model.chartSeries(for: node.id, requested: requested)
         print(String(
             format: "geometry node=%@ window=%.1f buckets=%d bucketSeconds=%.1f zoomed=%@ available=%.1f",
-            node.name, scale.window, scale.buckets, scale.bucketSeconds,
-            scale.zoomed ? "true" : "false", available
+            node.name, chart.window, chart.buckets, chart.bucketSeconds,
+            chart.zoomed ? "true" : "false", chart.available
         ))
         func line(_ label: String, _ values: [Double?]) {
             print(label + " " + values.map { $0.map { String(format: "%.2f", $0) } ?? "-" }
                 .joined(separator: ","))
         }
-        line("util", series.util)
-        line("power", series.power)
-        line("temp", series.temp)
-        line("utilLow", series.utilLow)
-        line("utilHigh", series.utilHigh)
+        line("util", chart.util)
+        line("power", chart.power)
+        line("temp", chart.temp)
+        line("utilLow", chart.utilLow)
+        line("utilHigh", chart.utilHigh)
         exit(0)
     }
     application.run()
@@ -883,6 +1020,10 @@ if let index = CommandLine.arguments.firstIndex(of: "--preview-settings"),
             previewNodes: model.nodes,
             onApply: { _ in }
         )
+        if CommandLine.arguments.contains("--with-frequency") {
+            // 预览也能看到探测后的真实频率卡片（否则 previewMode 不跑 .task，卡片显示“尚未探测”）。
+            await settingsModel.loadFrequencies()
+        }
         let content = SettingsView(model: settingsModel, previewMode: true)
             .background(Color(nsColor: .windowBackgroundColor))
         // Two passes: card heights equalise through a preference, so the first
@@ -977,7 +1118,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--preview-main"),
             position + 1 < CommandLine.arguments.count ? Double(CommandLine.arguments[position + 1]) : nil
         }
         if let demoCount {
-            model.useDemoData(nodeCount: demoCount)
+            await model.useDemoData(nodeCount: demoCount)
         } else {
             await model.start()
             let deadline = Date().addingTimeInterval(collectSeconds ?? 40)
@@ -994,26 +1135,27 @@ if let index = CommandLine.arguments.firstIndex(of: "--preview-main"),
                 try? await Task.sleep(for: .milliseconds(500))
             }
             if let node = model.nodes.first {
-                print("  collect: refresh=\(refreshCount) 次 history=\(model.historyPoints(for: node.id, window: 86_400).count) 点"
+                let historyCount = await model.historyPoints(for: node.id, window: 86_400).count
+                print("  collect: refresh=\(refreshCount) 次 history=\(historyCount) 点"
                     + " watts=\(model.energySnapshot?.currentWatts.map { String(format: "%.0f", $0) } ?? "-")"
                     + " coverage24h=\(model.energySnapshot.map { String(format: "%.3f", $0.coverage24h) } ?? "-")")
             }
         }
         if let selectDay {
-            model.setTokenDay(selectDay)
-            model.setEnergyDay(selectDay)
+            await model.setTokenDay(selectDay)
+            await model.setEnergyDay(selectDay)
         }
         // --feed-real：把已加载账本（--data-dir）的一段真实窗口循环投喂，
         // 渲染出的「现在」端是喂过之后的活动状态；--seconds 控制投喂秒数。
-        if CommandLine.arguments.contains("--feed-real"),
-            let feeder = RealDataFeeder(ledgers: model.ledgers)
-        {
-            let feedSeconds = CommandLine.arguments.firstIndex(of: "--seconds").flatMap { position in
-                position + 1 < CommandLine.arguments.count ? Double(CommandLine.arguments[position + 1]) : nil
-            } ?? 12
-            feeder.feedTicks(max(1, Int(feedSeconds / 2)))
-            model.mirrorLedgers()
-            print("  feed: ticks=\(feeder.fedTicks)")
+        if CommandLine.arguments.contains("--feed-real") {
+            if let feeder = await RealDataFeeder.make(ledgers: model.ledgers) {
+                let feedSeconds = CommandLine.arguments.firstIndex(of: "--seconds").flatMap { position in
+                    position + 1 < CommandLine.arguments.count ? Double(CommandLine.arguments[position + 1]) : nil
+                } ?? 12
+                await feeder.feedTicks(max(1, Int(feedSeconds / 2)))
+                await model.mirrorLedgers()
+                print("  feed: ticks=\(feeder.fedTicks)")
+            }
         }
         if let theme = previewThemeOverride() {
             model.overrideTheme(theme)
@@ -1028,6 +1170,9 @@ if let index = CommandLine.arguments.firstIndex(of: "--preview-main"),
         case "machine": if let first = model.nodes.first { state.page = .machine(first.id) }
         default: state.page = .overview
         }
+        // ImageRenderer does not run .task, so warm the chart cache so the
+        // machine page still renders its chart on the very first frame.
+        await model.warmChartCache()
         let content = MainWindowView(model: model, state: state, onOpenSettings: {}, scrolls: false)
             .frame(width: width, height: height)
         let host = NSHostingView(rootView: content)
@@ -1045,14 +1190,20 @@ if let index = CommandLine.arguments.firstIndex(of: "--preview-main"),
         }
         try? png.write(to: URL(fileURLWithPath: path))
         let energy = model.energySnapshot
+        let historyCount: Int
+        if let first = model.nodes.first {
+            historyCount = await model.historyPoints(for: first.id, window: 3600).count
+        } else {
+            historyCount = 0
+        }
         print(
             "main preview: \(path) page=\(String(describing: state.page)) rendered=\(Int(image.size.width))x\(Int(image.size.height))pt"
                 + " nodes=\(model.nodes.count) events=\(model.events.count)"
                 + " energy24h=\(energy.map { String(format: "%.2f", $0.energy24hKWh) } ?? "-")kWh"
                 + " tokens=\(compactTokens(model.tokenTotals.completion))"
-                + " history=\(model.nodes.first.map { model.historyPoints(for: $0.id, window: 3600).count } ?? 0) 点"
+                + " history=\(historyCount) 点"
         )
-        model.saveLedgers()
+        await model.saveLedgers()
         await model.collector.stop()
         exit(0)
     }
@@ -1077,7 +1228,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--preview-detail"),
         GpuChartRenderContext.offscreen = true
         let model = AppModel(collector: ClusterCollector(), readOnlyLedgers: true, ledgerDirectory: previewDataDir())
         if let demoCount {
-            model.useDemoData(nodeCount: demoCount)
+            await model.useDemoData(nodeCount: demoCount)
         } else {
             await model.start()
             // Let the first slow probe land so the columns show real detail.
@@ -1140,7 +1291,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--preview"),
         let model = AppModel(collector: ClusterCollector(), readOnlyLedgers: true, ledgerDirectory: previewDataDir())
         if let demoCount {
             // Synthetic fleet: renders N machines (any N) without needing them.
-            model.useDemoData(nodeCount: demoCount)
+            await model.useDemoData(nodeCount: demoCount)
         } else {
             await model.start()
         }

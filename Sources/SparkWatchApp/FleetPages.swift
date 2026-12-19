@@ -429,7 +429,7 @@ struct EnergyPage: View {
                         showValues: true,
                         selection: Binding(
                             get: { model.selectedEnergyDay },
-                            set: { model.setEnergyDay($0) }
+                            set: { day in Task { await model.setEnergyDay(day) } }
                         )
                     )
                     Text("最后一根是今天（未结束）。柱顶是当天 kWh；点某根柱看当天详情，再点一次或 ✕ 收起。没有覆盖的那天画成小竖条，而不是零高。")
@@ -441,7 +441,7 @@ struct EnergyPage: View {
                 // 选中即面板，不弹窗：详情内联在图下方展开。
                 if let detail = model.energyDayDetail {
                     EnergyDayDetailPanel(detail: detail, palette: palette) {
-                        model.setEnergyDay(nil)
+                        Task { await model.setEnergyDay(nil) }
                     }
                 }
             }
@@ -573,7 +573,7 @@ struct TokenPage: View {
                             showValues: true,
                             selection: Binding(
                                 get: { model.selectedTokenDay },
-                                set: { model.setTokenDay($0) }
+                                set: { day in Task { await model.setTokenDay(day) } }
                             )
                         )
                         HStack(spacing: 12) {
@@ -591,7 +591,7 @@ struct TokenPage: View {
                     // 选中即面板，不弹窗：详情内联在图下方展开，保留上下文。
                     if let detail = model.tokenDayDetail {
                         TokenDayDetailPanel(detail: detail, palette: palette) {
-                            model.setTokenDay(nil)
+                            Task { await model.setTokenDay(nil) }
                         }
                     }
                 }
@@ -621,7 +621,7 @@ struct TokenPage: View {
             label: { $0.label },
             selection: Binding(
                 get: { model.tokenRange },
-                set: { model.setTokenRange($0) }
+                set: { range in Task { await model.setTokenRange(range) } }
             ),
             palette: palette
         )
@@ -959,7 +959,7 @@ struct BenchmarkPage: View {
         let elapsed = Date().timeIntervalSince(started)
         status = String(format: "完成，用时 %.0f 秒 · %d 档", elapsed, results.count)
         let best = results.compactMap(\.aggregateDecodeTPS).max()
-        model.noteAction(
+        await model.noteAction(
             "解码基准完成：\(node.name) 最高合计吞吐 \(best.map { String(format: "%.1f", $0) } ?? "--") tok/s（\(results.count) 档并发）",
             severity: .success, kind: "bench.decode", node: node
         )

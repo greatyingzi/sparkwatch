@@ -145,7 +145,10 @@ public struct EnergyLedger: Sendable, Codable {
         var tokens24 = 0.0
         // 按 key 排序后再累加：字典的遍历顺序在 encode/decode 之间会变，浮点加法
         // 又不是严格结合的——不排序的话同一个账本序列化再读回来，最后一位会飘。
-        for (key, bucket) in buckets.sorted(by: { $0.key < $1.key }) {
+        // 只对 Int 键排序再查桶：原写法把 (key, Bucket) 整对搬动，44k 个桶的
+        // 排序成本远高于排序 44k 个 Int，而顺序（浮点累加的确定性）不变。
+        for key in buckets.keys.sorted() {
+            guard let bucket = buckets[key] else { continue }
             let at = Double(key) * 60
             if at >= cut24 {
                 wh24 += bucket.wh
@@ -266,7 +269,14 @@ public struct EnergyLedger: Sendable, Codable {
 
     private mutating func prune(_ now: Date) {
         let cutoff = now.addingTimeInterval(-retention).timeIntervalSince1970
-        buckets = buckets.filter { Double($0.key) * 60 >= cutoff }
+        // 过期 bucket 删掉即可；不再用 filter 重建包含 4.4 万项的整个字典
+        // （每拍 record 都做一次，sample 实测是 19 ms/拍中的大头）。
+        // 过期判定与原实现等价：key*60 < cutoff ⇔ key < ceil(cutoff/60)。
+        let cutoffMinute = Int((cutoff / 60).rounded(.up))
+        let expired = buckets.keys.filter { $0 < cutoffMinute }
+        if !expired.isEmpty {
+            for key in expired { buckets.removeValue(forKey: key) }
+        }
         if buckets.count > Self.maxBuckets {
             for key in buckets.keys.sorted().prefix(buckets.count - Self.maxBuckets) {
                 buckets.removeValue(forKey: key)

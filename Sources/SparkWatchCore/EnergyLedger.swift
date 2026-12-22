@@ -11,12 +11,17 @@ import Foundation
 /// 查询，只存一个累计值就无法扣除过期部分。分钟桶（最多 44640 个）内存可忽略，
 /// 而 `hourlyWatts` 直接按桶聚合就能算。
 ///
+/// 口径是**机队合计**：每分钟桶的 `wh` 是所有在采机器这一分钟的电之和；
+/// `coveredMs` 是该分钟被至少一台机器覆盖的时间（并集，不随机器数翻倍）。
+/// 因此 `wh × 3_600_000 / coveredMs` 是机队总功率（W），kWh 是所有机器合计，
+/// 分布式部署的 head 与 headless worker 都各算一份。
+///
 /// 为什么不记账「计数器倒退」：引擎重启后 token 计数归零，若直接相减就是巨大的
 /// 负数——电还在照用，但 token 账目会被一次重启永久污染。规矩与 TokenLedger 一致：
 /// 倒退/重启一律只重新取基线。
 public struct EnergyLedger: Sendable, Codable {
     public struct Snapshot: Sendable, Equatable {
-        /// 最近 30 秒瓦数均值。无采样则 nil。
+        /// 最近 30 秒机队总功率的均值（同一拍的机器瓦数先求和）。无采样则 nil。
         public var currentWatts: Double?
         public var energy24hKWh: Double
         public var energy31dKWh: Double
@@ -49,8 +54,8 @@ public struct EnergyLedger: Sendable, Codable {
     // internal 而非 private：DayQueries.swift 的按天查询/播种要读写分钟桶，
     // 同模块跨文件访问需要 internal；public 契约不变。
     struct Bucket: Codable {
-        var wh: Double = 0            // 这一分钟内积出的电（Wh）
-        var coveredMs: Double = 0     // 这一分钟内被采样连续覆盖的毫秒
+        var wh: Double = 0            // 这一分钟内所有机器积出的电之和（Wh）
+        var coveredMs: Double = 0     // 这一分钟内被至少一台机器覆盖的毫秒（并集）
         var outputTokens: Double = 0  // 这一分钟内（被覆盖的）输出 token 增量
     }
 
@@ -63,6 +68,29 @@ public struct EnergyLedger: Sendable, Codable {
     private struct RecentSample: Codable {
         var at: Date
         var value: Double
+    }
+
+    /// 同一拍里一台机器的能耗输入（供批量 `record` 使用）。
+    public struct NodeEnergyInput: Sendable {
+        public var nodeID: UUID
+        public var watts: Double?
+        public var outputTokens: Double?
+        public var countEnergy: Bool
+        public var countTokens: Bool
+
+        public init(
+            nodeID: UUID,
+            watts: Double?,
+            outputTokens: Double?,
+            countEnergy: Bool = true,
+            countTokens: Bool = true
+        ) {
+            self.nodeID = nodeID
+            self.watts = watts
+            self.outputTokens = outputTokens
+            self.countEnergy = countEnergy
+            self.countTokens = countTokens
+        }
     }
 
     /// 保留窗口（秒），默认 31 天。
@@ -89,13 +117,12 @@ public struct EnergyLedger: Sendable, Codable {
         self.maxGap = maxGap
     }
 
-    /// 记录一次采样。
+    /// 记录一台机器的采样（单机入口；等价于只传一条的批量 `record`）。
     ///
     /// - Parameters:
-    ///   - watts: 整机瓦数（通常来自 `estimateWatts`）。nil 表示这一刻没有可信瓦数。
+    ///   - watts: 这台机器的整机瓦数（通常来自 `estimateWatts`）。nil 表示这一刻没有可信瓦数。
     ///   - outputTokens: 该节点的**累计**输出 token 计数（内部差分成增量）。nil 表示不记账。
-    ///   - countEnergy: 只对 head/standalone 计数。worker 传 false——否则一台机队的电
-    ///     会被 head 和 worker 各算一遍，凭空翻倍。
+    ///   - countEnergy: 是否把它的电计入机队合计。正常监控的节点一律 true，worker 也计。
     ///   - countTokens: 是否记 token。引擎不报 token 的节点传 false。
     public mutating func record(
         nodeID: UUID,
@@ -105,34 +132,78 @@ public struct EnergyLedger: Sendable, Codable {
         countEnergy: Bool = true,
         countTokens: Bool = true
     ) {
-        if let previous = nodes[nodeID] {
-            let dtMs = now.timeIntervalSince(previous.at) * 1000
-            // 间隔为负（时钟回拨）或超过 maxGap（断口）都不积分。
-            if dtMs >= 0, dtMs <= maxGap * 1000 {
-                var wh = 0.0
-                var coveredMs = 0.0
-                var tokens = 0.0
-                if countEnergy {
-                    coveredMs = dtMs
-                    if let watts { wh = watts * dtMs / 3_600_000 }
+        record(
+            [NodeEnergyInput(
+                nodeID: nodeID, watts: watts, outputTokens: outputTokens,
+                countEnergy: countEnergy, countTokens: countTokens
+            )],
+            at: now
+        )
+    }
+
+    /// 批量记录同一拍（同一个 `now`）的所有机器。
+    ///
+    /// 覆盖毫秒取这一拍各机器采样区间的**并集**（区间都止于 `now`，所以就是
+    /// 最长的一个有效间隔），并且只累加该分钟里尚未被前面的拍覆盖的部分——
+    /// 否则一台机器漏了一拍再回来，它的长间隔会把已经算过的覆盖再算一遍。
+    /// 逐台单独调用会把覆盖时间相加，两台机器就变成 120 秒/分钟，把机队总功率
+    /// 摊成单机均值。电量仍按台累加：`wh` 是这一拍所有机器的 Wh 之和。
+    public mutating func record(_ inputs: [NodeEnergyInput], at now: Date) {
+        var wh = 0.0
+        var tokens = 0.0
+        var maxCoveredMs = 0.0
+        var previousCoverageEnd: Double? = nil
+        let nowSec = now.timeIntervalSince1970
+        let nowMinute = Int(floor(nowSec / 60))
+        var fleetWatts = 0.0
+        var hasWatts = false
+
+        for input in inputs {
+            if let previous = nodes[input.nodeID] {
+                let dtMs = now.timeIntervalSince(previous.at) * 1000
+                // 间隔为负（时钟回拨）或超过 maxGap（断口）都不积分。
+                if dtMs >= 0, dtMs <= maxGap * 1000 {
+                    if input.countEnergy {
+                        maxCoveredMs = max(maxCoveredMs, dtMs)
+                        let prevSec = previous.at.timeIntervalSince1970
+                        // 只把同一分钟里上一拍的覆盖终点当成已覆盖边界；跨分钟的
+                        // 间隔按老规矩整个记到当前分钟桶。
+                        if Int(floor(prevSec / 60)) == nowMinute {
+                            previousCoverageEnd = max(previousCoverageEnd ?? prevSec, prevSec)
+                        }
+                        if let watts = input.watts {
+                            wh += watts * dtMs / 3_600_000
+                        }
+                    }
+                    if input.countTokens, let outputTokens = input.outputTokens {
+                        tokens += Self.delta(new: outputTokens, old: previous.outputTokens)
+                    }
                 }
-                if countTokens, let outputTokens {
-                    tokens = Self.delta(new: outputTokens, old: previous.outputTokens)
-                }
-                if wh != 0 || coveredMs != 0 || tokens != 0 {
-                    addToBucket(now, wh: wh, coveredMs: coveredMs, tokens: tokens)
-                }
+            }
+
+            var state = nodes[input.nodeID] ?? NodeState(at: now, watts: nil, outputTokens: nil)
+            state.at = now
+            state.watts = input.watts
+            // token 计数为 nil 时保留旧基线（下一次仍从旧基线差分），避免 nil 把基线抹掉。
+            if let outputTokens = input.outputTokens { state.outputTokens = outputTokens }
+            nodes[input.nodeID] = state
+
+            if input.countEnergy, let watts = input.watts {
+                fleetWatts += watts
+                hasWatts = true
             }
         }
 
-        var state = nodes[nodeID] ?? NodeState(at: now, watts: nil, outputTokens: nil)
-        state.at = now
-        state.watts = watts
-        // token 计数为 nil 时保留旧基线（下一次仍从旧基线差分），避免 nil 把基线抹掉。
-        if let outputTokens { state.outputTokens = outputTokens }
-        nodes[nodeID] = state
-
-        if countEnergy, let watts { pushRecent(at: now, value: watts) }
+        var coveredMs = 0.0
+        if maxCoveredMs > 0 {
+            let startSec = nowSec - maxCoveredMs / 1000
+            let baseline = previousCoverageEnd ?? startSec
+            coveredMs = max(0, nowSec - max(startSec, baseline)) * 1000
+        }
+        if wh != 0 || coveredMs != 0 || tokens != 0 {
+            addToBucket(now, wh: wh, coveredMs: coveredMs, tokens: tokens)
+        }
+        if hasWatts { pushRecent(at: now, value: fleetWatts) }
         prune(now)
     }
 

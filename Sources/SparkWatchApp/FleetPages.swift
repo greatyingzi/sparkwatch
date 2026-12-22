@@ -310,7 +310,7 @@ struct EnergyPage: View {
                 meta: [
                     "\(model.nodes.count) 台机器",
                     snapshot.map { String(format: "24 小时覆盖 %.0f%%", $0.coverage24h * 100) } ?? "等待数据",
-                    "估算值，非墙上功率计",
+                    "全机队合计 · 估算值",
                     "按本地日聚合",
                 ],
                 palette: palette
@@ -327,7 +327,7 @@ struct EnergyPage: View {
                             .foregroundStyle(.secondary)
                         Spacer(minLength: 0)
                         if let watts = snapshot?.currentWatts {
-                            Text(String(format: "当前 %.0f W", watts))
+                            Text(String(format: "当前合计 %.0f W", watts))
                                 .font(.system(size: 12.5, weight: .medium, design: .rounded))
                                 .monospacedDigit()
                                 .foregroundStyle(palette.violet)
@@ -359,7 +359,7 @@ struct EnergyPage: View {
                 )
             }
 
-            Text("整机瓦数 = GPU 轨实测 + CPU 估算（按 TDP 线性）+ 23 W 外设底，上限 240 W。GB10 没有整机功率计（无 RAPL、无 hwmon 功率传感器、无 BMC），所以这是一个模型，不是测量值。")
+            Text("每台整机瓦数 ≈ clamp(1.61 × GPU 轨实测 + 95 × CPU 负载比例, 20 W, 200 W)；本页的 kWh 与 W 是所有监控机器的合计。GB10 没有整机功率计（无 RAPL、无 hwmon 功率传感器、无 BMC），所以这是一个模型，不是测量值。")
                 .font(.system(size: 11.5, design: .rounded))
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -385,7 +385,7 @@ struct EnergyPage: View {
                     value: watts,
                     // 24 根柱放不下常驻数字：数值走悬停 chip（DailyBars 的规矩）。
                     valueText: watts.map { String(format: "%.0f W", $0) },
-                    help: watts.map { String(format: "%@ · %.0f W", hourLabel(index), $0) }
+                    help: watts.map { String(format: "%@ · 合计 %.0f W", hourLabel(index), $0) }
                         ?? "\(hourLabel(index)) · 无完整覆盖"
                 )
             },

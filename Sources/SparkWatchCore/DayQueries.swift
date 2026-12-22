@@ -214,7 +214,7 @@ extension TokenLedger {
 
 // MARK: - 能耗：某一天
 
-/// 某一个本地日的能耗明细。整台机队口径（与 EnergyLedger 一致：worker 不重复计电）。
+/// 某一个本地日的能耗明细。整台机队合计口径（与 EnergyLedger 一致：Wh 按台求和，覆盖时间取并集）。
 public struct EnergyDayDetail: Sendable, Equatable {
     /// 本地日，格式 yyyy-MM-dd。
     public var day: String

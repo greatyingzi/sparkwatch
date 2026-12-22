@@ -248,10 +248,10 @@ struct EnergyDayDetailPanel: View {
                     HStack(alignment: .top, spacing: 0) {
                         statCell("当天电量", String(format: "%.2f", detail.kwh!), unit: "kWh",
                                  help: "该日分钟桶积分的 Wh ÷ 1000（估算模型，不是功率计）")
-                        statCell("平均功率", detail.avgWatts.map { String(format: "%.0f", $0) }, unit: "W",
-                                 help: "覆盖时间加权的平均瓦数")
+                        statCell("平均总功率", detail.avgWatts.map { String(format: "%.0f", $0) }, unit: "W",
+                                 help: "覆盖时间加权的机队总功率均值")
                         statCell("峰值小时", detail.peakWatts.map { String(format: "%.0f", $0) }, unit: "W",
-                                 help: "各小时均值里的最大值——那天最猛的一小时")
+                                 help: "各小时机队总功率均值里的最大值——那天最猛的一小时")
                         statCell("采样覆盖", String(format: "%.0f%%", detail.coverage * 100), unit: nil,
                                  help: "被采样覆盖的时间比例；缺口时段没有读数，不是零")
                     }
@@ -264,7 +264,7 @@ struct EnergyDayDetailPanel: View {
                                 label: "\(index)时",
                                 value: watts,
                                 valueText: watts.map { String(format: "%.0f W", $0) },
-                                help: watts.map { "\(index) 时 · 均值 \(String(format: "%.0f", $0)) W" }
+                                help: watts.map { "\(index) 时 · 合计均值 \(String(format: "%.0f", $0)) W" }
                                     ?? "\(index) 时 · 无覆盖"
                             )
                         },

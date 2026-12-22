@@ -186,11 +186,14 @@ actor LedgerStore {
         power: PowerEstimate = PowerEstimate(),
         at now: Date = Date()
     ) {
+        // 同一拍所有机器的能耗输入：批量入账时 Wh 按台求和、覆盖时间取并集。
+        var energyInputs: [EnergyLedger.NodeEnergyInput] = []
+        energyInputs.reserveCapacity(nodes.count)
         for node in nodes {
             let role = node.inference?.taskRole ?? ""
-            // A headless rank of a distributed deployment answers no HTTP and
-            // shares one GPU with its peer: counting its energy would bill the same
-            // watt twice, and it has no token counters to read at all.
+            // A headless rank of a distributed deployment answers no HTTP and has
+            // no token counters. It still runs its own GPU on its own wall power,
+            // so energy is a fleet total and every machine counts.
             let isWorker = role.contains("worker")
             let isServing = node.inference != nil && !isWorker
 
@@ -218,13 +221,14 @@ actor LedgerStore {
                     cpuUsagePct: node.system.cpuUsagePct,
                     model: power
                 )
-            energy.record(
-                nodeID: node.id,
-                at: now,
-                watts: watts,
-                outputTokens: isServing ? node.inference?.generationTokens : nil,
-                countEnergy: !isWorker,
-                countTokens: isServing
+            energyInputs.append(
+                EnergyLedger.NodeEnergyInput(
+                    nodeID: node.id,
+                    watts: watts,
+                    outputTokens: isServing ? node.inference?.generationTokens : nil,
+                    countEnergy: true,
+                    countTokens: isServing
+                )
             )
 
             if isServing {
@@ -241,6 +245,9 @@ actor LedgerStore {
 
             emitTransitionEvents(for: node, task: tasks.first { $0.nodes.contains(node.name) }, at: now)
         }
+
+        // 一次入账：两台机器各 60 W 是 120 W 的机队总功率，而不是 60 W 的均值。
+        energy.record(energyInputs, at: now)
 
         // **Persistence is scheduled by the caller after the projection is published.**
         //

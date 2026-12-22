@@ -14,8 +14,8 @@ import SparkWatchCore
 ///      被当成重启而记零）。
 ///
 /// 只喂内存（配 readOnly 实例），save() 门保证绝不落盘。能耗账本的分钟桶是
-/// **机队聚合**的（record 按 countEnergy 头节点规则累计），所以能耗一律只记
-/// primary 节点一份，绝不把机队瓦数按节点翻倍。
+/// **机队聚合**的（wh 按台求和，覆盖时间取并集），分钟桶的瓦数就是机队总功率。
+/// 回放把它记在 primary 一条上：单条记录的 wh/覆盖仍是同一总功率，不是按节点翻倍。
 @MainActor
 final class RealDataFeeder {
     private let ledgers: LedgerStore

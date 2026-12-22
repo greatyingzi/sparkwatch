@@ -1073,7 +1073,7 @@ traffic to the machines:
 | ledger | rule | kept |
 | --- | --- | --- |
 | `GpuHistory` | one point series per node, merged by **minGap time slot** (latest value in a slot wins) — *not* "replace the last point if it is too close", which leaves the curve with a single point forever | 8 hours |
-| `EnergyLedger` | minute buckets integrating `Wh += W × Δt / 3_600_000`; watts = measured GPU rail + estimated CPU + 23 W peripheral floor, capped at 240 W; intervals >10 s are not integrated | 31 days |
+| `EnergyLedger` | minute buckets integrating `Wh += W × Δt / 3_600_000`; **summed over every machine** (including TP workers), coverage time is the union of per-node intervals; reported watts are the fleet total of per-machine estimates (`clamp(1.61 × GPU rail + 95 × CPU load fraction, 20, 200)` W); intervals >10 s are not integrated | 31 days |
 | `TokenLedger` | per (node, port, model) differences of cumulative counters; a counter going backwards, jumping, or changing engine **re-baselines without recording**; cached ≤ prompt | 35 days |
 | `EventLog` | only **state changes** (up/down, throttle on/off, health item appearing/clearing, kernel-count rises, model switch, shutdown, benchmark finished); de-duplicated per key for 5 s | 2000 entries |
 

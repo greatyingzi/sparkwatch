@@ -170,16 +170,68 @@ struct EnergyLedgerTests {
         #expect(snapshot.coveredOutputTokens24h == 1000)
     }
 
-    /// worker 不重复计算：两台机器同样 100 W/5 s 一小时，只有计能的一台进账。
-    @Test func workerNotDoubleCounted() {
+    /// 机队合计：两台各 100 W 一小时 = 200 Wh = 0.2 kWh。覆盖时间取并集，
+    /// 仍是一小时而不是两台相加的两小时；W 口径是机队总功率（200 W）。
+    @Test func twoMachinesSumEnergyAndPower() {
         var ledger = EnergyLedger()
         for step in 0...720 {
             let at = base.addingTimeInterval(Double(step) * 5)
-            ledger.record(nodeID: nodeA, at: at, watts: 100, outputTokens: nil, countEnergy: true, countTokens: false)
-            ledger.record(nodeID: nodeB, at: at, watts: 100, outputTokens: nil, countEnergy: false, countTokens: false)
+            ledger.record(
+                [
+                    EnergyLedger.NodeEnergyInput(nodeID: nodeA, watts: 100, outputTokens: nil, countEnergy: true, countTokens: false),
+                    EnergyLedger.NodeEnergyInput(nodeID: nodeB, watts: 100, outputTokens: nil, countEnergy: true, countTokens: false)
+                ],
+                at: at
+            )
         }
-        let snapshot = ledger.snapshot(now: base.addingTimeInterval(3600))
-        #expect(abs(snapshot.energy24hKWh - 0.1) < 0.001)
+        let now = base.addingTimeInterval(3600)
+        let snapshot = ledger.snapshot(now: now)
+        #expect(abs(snapshot.energy24hKWh - 0.2) < 0.001)
+        #expect(abs(snapshot.energy31dKWh - 0.2) < 0.001)
+        #expect(abs(snapshot.coverage24h - 1.0 / 24.0) < 1e-6)
+        #expect(abs((snapshot.currentWatts ?? -1) - 200) < 1e-9)
+
+        let bars = ledger.hourlyWatts(hours: 2, now: now)
+        #expect(abs((bars[0] ?? -1) - 200) < 1)
+        #expect(abs((bars[1] ?? -1) - 200) < 1)
+
+        let lastMinute = Int(now.timeIntervalSince1970 / 60)
+        #expect(abs((ledger.recordedWatts(atMinute: lastMinute) ?? -1) - 200) < 1)
+
+        let days = ledger.daily(days: 1, now: now, timeZone: TimeZone(secondsFromGMT: 0)!)
+        #expect(abs((days[0].kwh ?? -1) - 0.2) < 0.001)
+        #expect(abs((days[0].avgWatts ?? -1) - 200) < 1)
+        #expect(abs(days[0].coverage - 1.0 / 24.0) < 1e-6)
+    }
+
+    /// 覆盖时间是并集：B 缺席一拍后再回来，A 的 5 s 与 B 的 10 s 只算最长的
+    /// 10 s 覆盖；Wh 仍按台累加，所以 wh/coveredMs 是这 10 s 的机队平均总功率。
+    @Test func batchCoverageIsUnionAndEnergySums() {
+        var ledger = EnergyLedger(maxGap: 12)   // 让 B 的 10 s 间隔明确落在有效窗口内
+        let at0 = base
+        let at1 = base.addingTimeInterval(5)
+        let at2 = base.addingTimeInterval(10)
+        ledger.record(
+            [
+                EnergyLedger.NodeEnergyInput(nodeID: nodeA, watts: 100, outputTokens: nil),
+                EnergyLedger.NodeEnergyInput(nodeID: nodeB, watts: 200, outputTokens: nil)
+            ],
+            at: at0
+        )
+        ledger.record([EnergyLedger.NodeEnergyInput(nodeID: nodeA, watts: 100, outputTokens: nil)], at: at1)
+        ledger.record(
+            [
+                EnergyLedger.NodeEnergyInput(nodeID: nodeA, watts: 100, outputTokens: nil),
+                EnergyLedger.NodeEnergyInput(nodeID: nodeB, watts: 200, outputTokens: nil)
+            ],
+            at: at2
+        )
+        let key = Int(at2.timeIntervalSince1970 / 60)
+        let bucket = ledger.buckets[key]
+        #expect(bucket != nil)
+        #expect(abs((bucket?.coveredMs ?? -1) - 10_000) < 1e-6)   // 不是 5 s + 10 s = 15 s
+        #expect(abs((bucket?.wh ?? -1) - 3000.0 / 3600.0) < 1e-9)  // 100 W×5 s + 100 W×5 s + 200 W×10 s
+        #expect(abs((ledger.recordedWatts(atMinute: key) ?? -1) - 300) < 1e-6)
     }
 
     /// hourlyWatts 长度正确，缺数据的小时为 nil。

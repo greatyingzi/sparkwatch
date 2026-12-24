@@ -18,6 +18,8 @@ final class AppModel: ObservableObject {
     }
 
     @Published private(set) var nodes: [NodeSnapshot] = []
+    /// 沿触发式系统通知（菜单栏 ⚠ 之外的第二条腿），见 `AlertNotifier`。
+    private let alertNotifier = AlertNotifier()
     @Published private(set) var history: [UUID: History] = [:]
     @Published var lastUpdate = Date()
     @Published var statusBarText = "DGX …"
@@ -334,6 +336,7 @@ final class AppModel: ObservableObject {
             await mirrorLedgers()
         }
         for snapshot in snapshots {
+            alertNotifier.observe(id: snapshot.id, name: snapshot.name, report: snapshot.health)
             var entry = history[snapshot.id] ?? History()
             if let util = snapshot.gpu.utilPct { entry.util.append(util) }
             if let pct = snapshot.gpu.memUsedPct { entry.memPct.append(pct) }

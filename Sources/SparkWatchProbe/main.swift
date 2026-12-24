@@ -114,7 +114,7 @@ if let index = arguments.firstIndex(of: "--render"), index + 1 < arguments.count
             previousBusy = busy
             if sample.runningTokens != nil || sample.decodeTPSNative != nil { sawLiveSource = true }
             let trustworthy = SpeedDisplay.rateIsTrustworthy(intervalSeconds: gap, activeCadence: 2)
-            let resolution = InferenceRateResolver.resolve(
+            var resolution = InferenceRateResolver.resolve(
                 nativeRate: sample.decodeTPSNative,
                 nativeBusy: busy,
                 gaugeRate: gaugeRate,
@@ -123,6 +123,19 @@ if let index = arguments.firstIndex(of: "--render"), index + 1 < arguments.count
                 justFinished: justFinished,
                 hasLiveSource: sawLiveSource
             )
+            if engineName == EngineKind.omlx.label {
+                // 与 Collector 同口径：oMLX 计数只在请求结算边界发布、/api/status
+                // 只有会话平均；解码速率用引擎自计时 Δtokens ÷ Δdecode_seconds。
+                resolution = InferenceRateResolver.resolve(
+                    nativeRate: nil,
+                    nativeBusy: busy,
+                    gaugeRate: nil,
+                    wallRate: nil,
+                    engineRate: engineRate,
+                    justFinished: justFinished,
+                    hasLiveSource: true
+                )
+            }
             if resolution.source == "boundary" { decodeTracker.discardLastRate() }
             if let tps = resolution.tps {
                 sample.decodeTPS = tps

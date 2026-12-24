@@ -27,7 +27,7 @@ public enum Diagnostics {
 
     /// Ports commonly used by local inference servers — used as a fallback when
     /// the box cannot enumerate its own listeners.
-    public static let candidatePorts = [8000, 18300, 18000, 8080, 30000, 11434, 1234, 5000, 8081, 9000]
+    public static let candidatePorts = [8000, 8010, 18300, 18000, 8080, 30000, 11434, 1234, 5000, 8081, 9000]
 
     /// Ports that are never an inference server, so probing them is just noise:
     /// ssh / dns / nfs / cups / https / the DGX Dashboard / Tailscale.
@@ -146,6 +146,7 @@ public enum Diagnostics {
                 if body.contains("\"data\"") { hit.engine = "LM Studio"; hit.confidence = 25 }
             case "v1":
                 if body.contains("\"owned_by\":\"llamacpp\"") { hit.engine = "llama.cpp" }
+                else if body.contains("\"owned_by\":\"omlx\"") { hit.engine = "oMLX"; hit.confidence = 25 }
                 if hit.engine == nil { hit.engine = "OpenAI 兼容" }
                 hit.confidence = max(hit.confidence, 10)
                 if let idRange = body.range(of: "\"id\":\"") {

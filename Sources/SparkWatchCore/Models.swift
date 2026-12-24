@@ -80,6 +80,9 @@ public struct NodeConfig: Codable, Identifiable, Sendable, Equatable {
     public var name: String
     public var sshHost: String
     public var sshUser: String
+    /// 本机推理节点（如 Mac 上的 oMLX）：不建 SSH / Dashboard 通道，只从本机
+    /// loopback 端点监听推理引擎；硬件卡片留空，健康判定不因无 SSH 而判 down。
+    public var isLocal: Bool = false
     public var dashboardLocalPort: Int
     /// Optional OpenAI/Prometheus metrics base, e.g. `http://100.64.0.1:18300`.
     /// Scraped directly over the tailnet — no tunnel, no credentials.
@@ -105,6 +108,7 @@ public struct NodeConfig: Codable, Identifiable, Sendable, Equatable {
         name: String,
         sshHost: String,
         sshUser: String = NSUserName(),
+        isLocal: Bool = false,
         dashboardLocalPort: Int = 19100,
         inferenceMetricsURL: String? = nil,
         inferenceApiKey: String? = nil,
@@ -116,6 +120,7 @@ public struct NodeConfig: Codable, Identifiable, Sendable, Equatable {
         self.name = name
         self.sshHost = sshHost
         self.sshUser = sshUser
+        self.isLocal = isLocal
         self.dashboardLocalPort = dashboardLocalPort
         self.inferenceMetricsURL = inferenceMetricsURL
         self.inferenceApiKey = inferenceApiKey
@@ -135,6 +140,7 @@ public struct NodeConfig: Codable, Identifiable, Sendable, Equatable {
         self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? "node"
         self.sshHost = try container.decodeIfPresent(String.self, forKey: .sshHost) ?? ""
         self.sshUser = try container.decodeIfPresent(String.self, forKey: .sshUser) ?? NSUserName()
+        self.isLocal = try container.decodeIfPresent(Bool.self, forKey: .isLocal) ?? false
         self.dashboardLocalPort = try container.decodeIfPresent(Int.self, forKey: .dashboardLocalPort) ?? 19100
         self.inferenceMetricsURL = try container.decodeIfPresent(String.self, forKey: .inferenceMetricsURL)
         self.inferenceApiKey = try container.decodeIfPresent(String.self, forKey: .inferenceApiKey)
@@ -367,12 +373,14 @@ public struct AppSettings: Codable, Sendable {
 public enum DataSource: String, Sendable {
     case dashboard
     case sshFallback
+    case local
     case down
 
     public var label: String {
         switch self {
         case .dashboard: "dash"
         case .sshFallback: "ssh"
+        case .local: "local"
         case .down: "down"
         }
     }

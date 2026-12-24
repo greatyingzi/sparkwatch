@@ -29,6 +29,7 @@ import Foundation
 public enum EngineKind: String, Sendable, CaseIterable {
     case vllm, sglang, llamaCpp = "llama.cpp", tensorFold = "TensorFold", hyperflare = "Hyperflare", tgi
     case ollama = "Ollama", lmStudio = "LM Studio"
+    case omlx = "oMLX"
     case openAICompatible = "OpenAI 兼容"
 
     public var label: String { rawValue }
@@ -268,8 +269,29 @@ public struct InferenceProbe: Sendable {
         if let listed = try await fetchJSON(base: base, path: "v1/models") {
             let entries = (listed["data"] as? [[String: Any]]) ?? (listed["models"] as? [[String: Any]])
             guard let first = entries?.first else { throw DashboardError.malformedTelemetry }
+            let owner = first["owned_by"] as? String
+            // oMLX（Apple Silicon MLX 推理服务）：/v1/models 每项 owned_by == "omlx"
+            // （oMLX server.py 里写死）。指标在 /api/status：会话累计计数 + 引擎平均
+            // 速率；累计时长从平均速率反推，供 EngineDecodeRateTracker /
+            // PrefillRateTracker 在请求结算边界算速率。它没有 Prometheus /metrics。
+            if owner == "omlx" {
+                var sample = InferenceSample()
+                sample.engine = EngineKind.omlx.label
+                sample.endpoint = base.absoluteString
+                sample.model = first["id"] as? String ?? first["name"] as? String
+                sample.capabilities = .init(
+                    hasTokenCounters: true,
+                    hasRequestCounters: true,
+                    hasSpeed: true,
+                    hasModelDetail: true
+                )
+                if let status = try await fetchJSON(base: base, path: "api/status") {
+                    Self.mergeOMLXStatus(status, into: &sample)
+                }
+                return sample
+            }
             var sample = InferenceSample()
-            sample.engine = (first["owned_by"] as? String) == "llamacpp" ? EngineKind.llamaCpp.label : EngineKind.openAICompatible.label
+            sample.engine = owner == "llamacpp" ? EngineKind.llamaCpp.label : EngineKind.openAICompatible.label
             sample.endpoint = base.absoluteString
             sample.model = first["id"] as? String ?? first["name"] as? String
             if let meta = first["meta"] as? [String: Any] {
@@ -493,6 +515,67 @@ public struct InferenceProbe: Sendable {
         }
         if let context = number(health["context_length"]) {
             sample.contextLength = Int(context)
+        }
+    }
+
+    /// oMLX `/api/status` → InferenceSample。
+    ///
+    /// 实测结构（oMLX server.py）：{status, version, uptime_seconds,
+    /// models_discovered/loaded/loading, loaded_models[], default_model,
+    /// active_requests, waiting_requests, total_requests,
+    /// total_prompt_tokens, total_completion_tokens, total_cached_tokens,
+    /// cache_efficiency, avg_prefill_tps, avg_generation_tps,
+    /// model_memory_used, model_memory_max}。
+    ///
+    /// 关键口径（server_metrics.py `_build_snapshot`）：
+    ///   avg_generation_tps = completion / generation_seconds
+    ///   avg_prefill_tps    = (prompt − cached) / prefill_seconds
+    ///   cache_efficiency   = cached / prompt × 100
+    /// 累计时长不在响应里，从平均速率反推——还原的是引擎自己的计时器，不是墙钟。
+    /// 计数只在请求结束时结算（record_request_complete），所以解码速率走
+    /// `EngineDecodeRateTracker`（Δtokens ÷ Δgeneration_seconds）的边界口径。
+    static func mergeOMLXStatus(_ status: [String: Any], into sample: inout InferenceSample) {
+        if let loaded = status["loaded_models"] as? [String],
+            let first = loaded.first, !first.isEmpty
+        {
+            sample.model = first
+        } else if let defaultModel = status["default_model"] as? String,
+            sample.model == nil, !defaultModel.isEmpty
+        {
+            sample.model = defaultModel
+        }
+        if let loaded = number(status["models_loaded"]) { sample.loadedModels = Int(loaded) }
+        if let active = number(status["active_requests"]) { sample.running = active }
+        if let waiting = number(status["waiting_requests"]) { sample.waiting = waiting }
+        if let requests = number(status["total_requests"]) { sample.requestsProcessed = requests }
+        if let prompt = number(status["total_prompt_tokens"]) { sample.promptTokens = prompt }
+        if let completion = number(status["total_completion_tokens"]) { sample.generationTokens = completion }
+        if let cached = number(status["total_cached_tokens"]) { sample.cachedTokens = cached }
+        if let efficiency = number(status["cache_efficiency"]) {
+            sample.cacheHitPct = min(max(efficiency, 0), 100)
+        }
+        // 累计计时的基线：空闲时显式写 0，让 EngineDecodeRateTracker /
+        // PrefillRateTracker 从第一个样本就建立基线——否则首个请求完成时的
+        // 速率会被丢掉（基线 nil → guard 不通过）。
+        let completion = number(status["total_completion_tokens"])
+        let genTPS = number(status["avg_generation_tps"]) ?? 0
+        if let completion {
+            if completion <= 0 { sample.decodeSeconds = 0 }
+            else if genTPS > 0.5 { sample.decodeSeconds = completion / genTPS }
+        }
+        let prompt = number(status["total_prompt_tokens"])
+        let cached = number(status["total_cached_tokens"]) ?? 0
+        let prefillTPS = number(status["avg_prefill_tps"]) ?? 0
+        if let prompt {
+            let processed = prompt - cached
+            if processed <= 0 { sample.prefillSeconds = 0 }
+            else if prefillTPS > 0.5 { sample.prefillSeconds = processed / prefillTPS }
+        }
+        if let used = number(status["model_memory_used"]), used > 0 {
+            sample.vramBytes = UInt64(max(used, 0))
+            if let maxBytes = number(status["model_memory_max"]), maxBytes > 0 {
+                sample.kvUsagePct = min(used / maxBytes * 100, 100)
+            }
         }
     }
 

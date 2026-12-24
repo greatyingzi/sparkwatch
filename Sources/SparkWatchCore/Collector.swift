@@ -175,16 +175,24 @@ public actor NodeRuntime {
         // that cannot call into the actor — and drop the stale token before any
         // loop runs, in memory *and* on disk, because `SessionStore` is what the
         // next launch reads.
-        let stored = SessionStore.token(for: config.id)
-        let storedExpiry = stored.flatMap(TelemetryParser.jwtExpiry)
-        if CredentialGate.isUsable(token: stored, expiry: storedExpiry) {
-            self.token = stored
-            self.tokenExpiry = storedExpiry
-        } else {
+        if config.isLocal {
+            // 本机推理节点没有 SSH/Dashboard 登录概念：跳过凭据闸门，
+            // 否则健康判定会常驻「需登录」警告。
             self.token = nil
             self.tokenExpiry = nil
-            self.needsCredentials = true
-            if stored != nil { SessionStore.clear(for: config.id) }
+            self.needsCredentials = false
+        } else {
+            let stored = SessionStore.token(for: config.id)
+            let storedExpiry = stored.flatMap(TelemetryParser.jwtExpiry)
+            if CredentialGate.isUsable(token: stored, expiry: storedExpiry) {
+                self.token = stored
+                self.tokenExpiry = storedExpiry
+            } else {
+                self.token = nil
+                self.tokenExpiry = nil
+                self.needsCredentials = true
+                if stored != nil { SessionStore.clear(for: config.id) }
+            }
         }
     }
 
@@ -241,10 +249,16 @@ public actor NodeRuntime {
     public func start() {
         guard !started else { return }
         started = true
-        Task { await hardwareLoop() }
-        Task { await slowLoop() }
-        Task { await inferenceLoop() }
-        startThermalStream()
+        if config.isLocal {
+            // 本机推理节点（Mac）：硬件也走本机采样（sysctl/vm_stat/ioreg），不建 SSH 通道。
+            Task { await localHardwareLoop() }
+            Task { await inferenceLoop() }
+        } else {
+            Task { await hardwareLoop() }
+            Task { await slowLoop() }
+            startThermalStream()
+            Task { await inferenceLoop() }
+        }
         if config.inferenceSource == .hidden {
             // The user said "not interesting": stop probing, and stop the
             // scanner from adopting something on its own.
@@ -267,7 +281,7 @@ public actor NodeRuntime {
             }
             return
         }
-        if config.autoDiscover, config.inferenceMetricsURL?.isEmpty != false {
+        if config.autoDiscover, config.inferenceMetricsURL?.isEmpty != false, !config.isLocal {
             Task { await discoverEndpoint(reason: "未配置端点，自动发现") }
         }
     }
@@ -332,6 +346,7 @@ public actor NodeRuntime {
     }
 
     private var source: DataSource {
+        if config.isLocal { return .local }
         if dashboardLive { return .dashboard }
         if sshLive { return .sshFallback }
         return .down
@@ -696,6 +711,36 @@ public actor NodeRuntime {
         return "http://127.0.0.1:\(localPort)"
     }
 
+    /// 本机节点的硬件通道：每 3 s 调一次 `LocalHardware.collect()`（sysctl /
+    /// vm_stat / ioreg，约 100 ms）。填进与 DGX 同口径的字段，UI 的 GPU 利用率环、
+    /// 显存/统一内存条与「可用内存」行就能显示；温度/功耗 mac 无 root 不可读，
+    /// 保持 nil（UI 显示占位）。
+    private func localHardwareLoop() async {
+        while started {
+            if let sample = LocalHardware.collect() {
+                gpu.utilPct = sample.gpu.utilPct
+                gpu.memTotalBytes = sample.gpu.memTotalBytes
+                gpu.memUsedBytes = sample.gpu.memUsedBytes
+                if let temp = sample.gpu.tempC { gpu.tempC = temp }
+                if let power = sample.gpu.powerW {
+                    gpu.powerW = power
+                    gpu.powerInstantW = power
+                }
+                if let cpuTemp = sample.system.cpuTempC { system.cpuTempC = cpuTemp }
+                if let cpuUsage = sample.system.cpuUsagePct { system.cpuUsagePct = cpuUsage }
+                system.memTotalBytes = sample.system.memTotalBytes
+                system.memAvailableBytes = sample.system.memAvailableBytes
+                system.memFreeBytes = sample.system.memFreeBytes
+                system.swapTotalBytes = sample.system.swapTotalBytes
+                system.swapFreeBytes = sample.system.swapFreeBytes
+                system.memPressureAvg10 = sample.system.memPressureAvg10
+                updatedAt = Date()
+                everLive = true
+            }
+            try? await Task.sleep(for: .seconds(3))
+        }
+    }
+
     private func hardwareLoop() async {
         var attempt = 0
         while started {
@@ -1008,7 +1053,7 @@ public actor NodeRuntime {
                         forceProbeAt = Date().addingTimeInterval(0.3)
                     }
 
-                    let resolution = InferenceRateResolver.resolve(
+                    var resolution = InferenceRateResolver.resolve(
                         nativeRate: sample.decodeTPSNative,
                         nativeBusy: engineBusy,
                         gaugeRate: gaugeRate,
@@ -1017,6 +1062,21 @@ public actor NodeRuntime {
                         justFinished: justFinished,
                         hasLiveSource: sawLiveSource
                     )
+                    if sample.engine == EngineKind.omlx.label {
+                        // oMLX 只在请求结束时结算计数（record_request_complete），
+                        // /api/status 只给会话平均速率、没有瞬时速率：以引擎自计时
+                        // 为分母（Δtokens ÷ Δgeneration_seconds）才是诚实的边界速率；
+                        // 墙钟 delta 会在结算瞬间虚高（同 TensorFold 的边界发布问题）。
+                        resolution = InferenceRateResolver.resolve(
+                            nativeRate: nil,
+                            nativeBusy: engineBusy,
+                            gaugeRate: nil,
+                            wallRate: nil,
+                            engineRate: engineRate,
+                            justFinished: justFinished,
+                            hasLiveSource: true
+                        )
+                    }
                     if resolution.source == "boundary" {
                         // The counter jump belonged to a request that has already
                         // ended; it is not this window's rate and must not linger.
@@ -1109,6 +1169,10 @@ public actor NodeRuntime {
                     }
                     inference = sample
                     lastInferenceSuccess = Date()
+                    // 推理通道也是本机节点（isLocal）的唯一活信号：刷新新鲜度，
+                    // 否则 AppModel 的样本闸门（按 updatedAt 判重）永远不应用新样本。
+                    everLive = true
+                    updatedAt = Date()
                 } catch {
                     consecutiveInferenceFailures += 1
                     inferenceError = String(describing: error)

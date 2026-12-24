@@ -391,7 +391,7 @@ public enum StatusBarText {
         switch snapshot.source {
         case .down: return .critical
         case .sshFallback: return .degraded
-        case .dashboard:
+        case .dashboard, .local:
             switch snapshot.health.level {
             case .ok, .unknown: return .good
             case .warning: return .warning

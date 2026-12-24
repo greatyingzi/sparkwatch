@@ -150,7 +150,7 @@ struct CompactCard: View {
 
     private var sourceTint: Color {
         switch snapshot.source {
-        case .dashboard: palette.info
+        case .dashboard, .local: palette.info
         case .sshFallback: palette.warn
         case .down: palette.danger
         }
